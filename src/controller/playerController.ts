@@ -57,6 +57,15 @@ export class PlayerController {
     if (!this.ship.active || !this.ship.scene) return;
     this.ship.radar.cycleLoadout();
   };
+  // 1 / 2 / 3 → select a missile directly, in the order the loadout lists
+  // them (VIM-177, VIM-220, VIM-90). Q still steps through them.
+  private selectWeaponKey(type: string): void {
+    if (!this.ship.active || !this.ship.scene) return;
+    this.ship.radar.selectWeapon(type);
+  }
+  private onKeyDown1 = () => this.selectWeaponKey('VIM-177');
+  private onKeyDown2 = () => this.selectWeaponKey('VIM-220');
+  private onKeyDown3 = () => this.selectWeaponKey('VIM-90');
   // J → activate the jammer (10 s burst, 20 s cooldown from activation)
   private onKeyDownJ = () => {
     if (!this.canOperate()) return;
@@ -191,6 +200,9 @@ export class PlayerController {
     kb?.on('keydown-T', this.onKeyDownT);
     kb?.on('keydown-ESC', this.onKeyDownEsc);
     kb?.on('keydown-Q', this.onKeyDownQ);
+    kb?.on('keydown-ONE', this.onKeyDown1);
+    kb?.on('keydown-TWO', this.onKeyDown2);
+    kb?.on('keydown-THREE', this.onKeyDown3);
     kb?.on('keydown-J', this.onKeyDownJ);
     kb?.on('keydown-I', this.onKeyDownI);
     kb?.on('keydown-F', this.onKeyDownF);
@@ -216,6 +228,9 @@ export class PlayerController {
     kb?.off('keydown-T', this.onKeyDownT);
     kb?.off('keydown-ESC', this.onKeyDownEsc);
     kb?.off('keydown-Q', this.onKeyDownQ);
+    kb?.off('keydown-ONE', this.onKeyDown1);
+    kb?.off('keydown-TWO', this.onKeyDown2);
+    kb?.off('keydown-THREE', this.onKeyDown3);
     kb?.off('keydown-J', this.onKeyDownJ);
     kb?.off('keydown-I', this.onKeyDownI);
     kb?.off('keydown-F', this.onKeyDownF);

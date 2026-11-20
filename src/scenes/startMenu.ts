@@ -26,7 +26,7 @@ const CONTROLS = [
     'R  RWS search   X  RWS > TWS > IRST > EMCON',
     'E  lock (STT, or IRST in IRST)   ESC  break lock',
     'F  pick next target (lock and TWS shot go to it)',
-    'Q  cycle missiles      SPACE  fire',
+    'Q  cycle missiles   1 / 2 / 3  VIM-177 / 220 / 90   SPACE  fire',
     'T  deploy chaff      J  jammer      I  IFF      M  menu',
     'C  ask Disco for a bogey dope (campaign)',
     'SHIFT + left click  set VIM-220 waypoint',

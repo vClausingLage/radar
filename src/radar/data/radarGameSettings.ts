@@ -575,6 +575,10 @@ export const IFF_STATE_VALID_MS = 8000;
 // interrogator's transmit/listen cycle.
 export const IFF_COOLDOWN_MS = 1500;
 
+// How long (ms) a track must stay in the picture before the scope offers
+// "IFF [I]". Keeps the label from flickering on tracks that vanish at once.
+export const IFF_HINT_DELAY_MS = 1500;
+
 // An AI radar interrogates its whole picture this often (ms), and only tracks
 // at least this old (scans): a one-scan track is as likely a thermal false
 // alarm as a ship and not worth a question.

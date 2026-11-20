@@ -112,13 +112,10 @@ export class RadarRenderer {
         // Transmitter off: the range readout doesn't mean anything, so it's
         // replaced by a standby indicator rather than a stale/zero range.
         if (standbyLabel) {
-            this.iffHintShown = false;
             this.rangeText.setText(`\n ${standbyLabel}`);
             this.rangeText.setColor('#ffff00');
         } else {
-            // IFF indicator: only while there is a track to ask about.
-            this.iffHintShown = iffHint;
-            this.rangeText.setText(`\n ${radarRange}${iffHint ? '\n\n IFF [I]' : ''}`);
+            this.rangeText.setText(`\n ${radarRange}`);
             this.rangeText.setColor('#00ff00');
         }
     }
@@ -170,7 +167,10 @@ export class RadarRenderer {
         this.jammerText = this.scene.add.text(startX, startY, '', { color: jammerStatus.color }).setOrigin(1, 0);
       }
       if (this.jammerText) {
-        this.jammerText.setText(`\n ${jammerStatus.label} `);
+        // The IFF indicator rides under the jammer label, one line clear of it.
+        // One Text object, not two: it shares the label's anchor and colour.
+        this.iffHintShown = iffHint && !standbyLabel;
+        this.jammerText.setText(`\n ${jammerStatus.label} ${this.iffHintShown ? '\n\n IFF [I] ' : ''}`);
         this.jammerText.setColor(jammerStatus.color);
         // Anchor to the start-edge tip and rotate tangent to the arc, mirroring
         // the loadout readout on the end edge. This tracks the cone at any

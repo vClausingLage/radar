@@ -253,8 +253,9 @@ const keyNeedsATrack: GameTest = {
         });
         const tracked = await ctx.waitUntil(() => Boolean(trackNear(ctx, friend)), FRAMES_PER_SWEEP * 10);
         ctx.check('a hull comes up on the scope', tracked);
-        await ctx.frames(2);
-        ctx.check('the scope indicator appears once there is a track', iffButtonVisible());
+        ctx.check('the indicator waits out a brand-new track', !iffButtonVisible());
+        const shown = await ctx.waitUntil(iffButtonVisible, 300);
+        ctx.check('the scope indicator appears once the track has held', shown);
         pressI(ctx);
         const track = trackNear(ctx, friend);
         ctx.check('the next press goes out at once', track !== undefined && iffStateOf(track) === 'friendly',

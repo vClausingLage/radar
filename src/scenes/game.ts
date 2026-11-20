@@ -11,7 +11,7 @@ import { profiler } from "../performance/profiler";
 import { GasCloud } from "../entities/gasCloud";
 import { Starfield } from "../entities/starfield";
 import { PlayerShip, Target } from "../entities/ship";
-import { CAMERA_ZOOM, playerShipSettings, VISIBILITY_FADE_BAND_PX, VISIBILITY_RANGE_PX, world } from "../settings";
+import { playerShipSettings, VISIBILITY_FADE_BAND_PX, VISIBILITY_RANGE_PX, world } from "../settings";
 import { createMissileFactory, MISSILE_SPAWNED_EVENT } from "../entities/missileFactory";
 import type { Missile } from "../entities/missiles";
 import { CollisionRegistrar } from "../physics/collisionRegistrar";
@@ -20,6 +20,7 @@ import { AudioPlayer } from "../audio/audioPlayer";
 import { RadarVoice } from "../audio/radarVoice";
 import { ShipStartup } from "../audio/startup";
 import { MissileCallout } from "../audio/missileCallout";
+import { CameraRig } from "./cameraRig";
 import { SIM_MAX_TICKS_PER_FRAME, SIM_STEP_MS, SIM_TICK_TOLERANCE_MS } from "../radar/data/radarGameSettings";
 
 // The briefing column: where it sits on screen, how wide, how long it stays.
@@ -107,6 +108,8 @@ export default class Game extends Phaser.Scene
   // "World edge" warning, shown while the ship presses against the boundary.
   private edgeWarning?: Phaser.GameObjects.Text;
   protected simTicks = 0;
+  // The view onto the world: follows the player, leading the radar cone.
+  private cameraRig?: CameraRig;
   // How much simulated time each of this frame's ticks carries.
   protected simStepMs = SIM_STEP_MS;
 
@@ -250,9 +253,7 @@ export default class Game extends Phaser.Scene
     });
 
     // CAMERA
-    this.cameras.main.setBounds(0, 0, this.world.width, this.world.height);
-    this.cameras.main.startFollow(this.player);
-    this.cameras.main.setZoom(CAMERA_ZOOM);
+    this.cameraRig = new CameraRig({ scene: this, ship: this.player, bounds: this.world });
 
     // Colliders
     if (this.player) {
@@ -346,8 +347,8 @@ export default class Game extends Phaser.Scene
 
   protected briefingMessage(): string {
     const messages: Record<ScenarioKey, string> = {
-      duel: 'There is a drone in front of you. It cannot move, but it works its radar, chaff and jammer to defend itself. Use it to practise different radar modes and weapons.',
-      occluded: 'There is a stationary drone behind the asteroid, out of your missiles\' reach from here. Close in, then use your VIM-220 with waypoints to go round the rock. It defends itself with chaff and jammer.',
+      duel: 'There is a target drone in front of you. It cannot move and does not defend itself - its radar only searches. Use it to practise tracking, locking and the VIM-177.',
+      occluded: 'There is a stationary drone behind the asteroid, out of your missiles\' reach from here. Close in, then use your VIM-220 with waypoints to go round the rock. It does not defend itself - its radar only searches.',
       skirmish: 'Free scenario.',
     };
     return messages[this.scenario];
@@ -442,27 +443,41 @@ export default class Game extends Phaser.Scene
   }
 
   // Scenario 1 — a single idle ship, within radar range, for the player to engage.
+  // A target drone, not an opponent: the brain comes out, so it never drops
+  // chaff, jams, locks or shoots. Its radar keeps searching on its own, so the
+  // RWR still shows a live emitter to practise against, and every return off
+  // it is clean skin echo — the whole track, lock and VIM-177 chain can be seen
+  // without a countermeasure muddying it.
   private buildDuel(): void {
-    this.targets.push(this.add.target({
+    const drone = this.add.target({
       x: 1370,
       y: 1750,
       direction: 270,
       speed: 0,
       type: 'cruiser',
       activity: 'inactive',
-    }));
+    });
+    drone.controller?.destroy();
+    drone.controller = undefined;
+    this.targets.push(drone);
   }
 
   // Scenario 2 — an idle ship in range but hidden behind a stationary asteroid.
+  // A target drone like the duel's: no brain, so no chaff or jammer to pull the
+  // VIM-220 off it. The rock is the whole problem here, and the waypoint route
+  // round it is the whole answer.
   private buildOccluded(): void {
-    this.targets.push(this.add.target({
+    const drone = this.add.target({
       x: 1500,
       y: 1800,
       direction: 270,
       speed: 0,
       type: 'cruiser',
       activity: 'inactive',
-    }));
+    });
+    drone.controller?.destroy();
+    drone.controller = undefined;
+    this.targets.push(drone);
     // Asteroid sits between the player's start and the target, blocking line of sight.
     this.registerTerrain(this.add.asteroid({
       position: { x: 1500, y: 1950 },
@@ -550,6 +565,8 @@ export default class Game extends Phaser.Scene
     if (!player || !player.active || !player.body) {
       return;
     }
+
+    this.cameraRig?.update(player, this.simTicks);
 
     // Remove destroyed targets from the array
     this.targets = this.targets.filter(t => t.active);

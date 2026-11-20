@@ -2,8 +2,24 @@
 // Enable profiling by setting DEBUG_PERFORMANCE in src/performance/profiler.ts
 // When enabled, logs system timing metrics every 60 frames
 
-// GAME
-export const CAMERA_ZOOM = .8
+// CAMERA (scenes/cameraRig.ts) — an offset scope: the view leads the radar cone
+// so the cone's far edge stays on screen on a short laptop display, instead of
+// spending half the screen on the empty space behind the ship.
+export const cameraSettings = {
+    // Zoom is fitted to the canvas so this much world (px) beyond the ring and
+    // MIN_BEHIND_PX behind the ship fit along the screen's shorter side, then
+    // clamped: below MIN_ZOOM ships and chaff stop being readable, above
+    // MAX_ZOOM a big monitor would just magnify instead of showing more.
+    // MIN_BEHIND_PX keeps the ship-mounted button panel (mode column down to
+    // SHOOT, ~220 px aft of the hull) on screen.
+    RING_MARGIN_PX: 60,
+    MIN_BEHIND_PX: 240,
+    MIN_ZOOM: .55,
+    MAX_ZOOM: 1,
+    // Fraction of the way to the wanted offset covered per 60 Hz sim tick. Low
+    // enough that a hard turn swings the view instead of whipping it.
+    LEAD_LERP: .05,
+}
 
 // WORLD bounds (the scene sets matter.world.setBounds from these in Game.create()).
 export const world = {

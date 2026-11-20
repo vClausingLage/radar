@@ -188,6 +188,13 @@ export class FireControl {
             return this.fireVim177(ctx) ? 'VIM-177' : null;
         } else if (mode === 'tws') {
             return this.fireVim220(ctx) ? 'VIM-220' : null;
+        } else if ((mode === 'emcon' || mode === 'irst') && this.hasFullVim220Route()) {
+            // Transmitter silent: no picture to pick a target from, but a full
+            // two-point route is all a VIM-220 needs. It flies the route dark,
+            // goes active at WP1 and searches along WP1 -> WP2 with its own
+            // seeker - the shooter never radiates. (Tracks are ignored: a
+            // silent radar has none worth shooting at.)
+            return this.fireVim220({ ...ctx, tracks: [] }) ? 'VIM-220' : null;
         }
         return null;
     }
@@ -205,6 +212,7 @@ export class FireControl {
             const cue = this.irCue(mode, ctx);
             if (cue === null) return { reason: 'VIM-90 NEEDS A LOCK', hint: 'X - IRST mode, E - lock' };
             if (!this.withinSeekerGimbal(ctx, cue)) return { reason: 'TARGET OFF BORESIGHT', hint: 'point the nose' };
+            if (mode === 'emcon') return { reason: 'NO TONE', hint: 'point the nose at the heat source' };
             return { reason: 'NO TONE', hint: 'close the range, get behind it' };
         }
         if (mode === 'stt') {
@@ -218,6 +226,9 @@ export class FireControl {
             return ctx.tracks.length === 0
                 ? { reason: 'NO TRACK TO SHOOT', hint: 'wait for a contact, or set a two-point route' }
                 : { reason: 'ALL TRACKS ENGAGED', hint: 'F - pick another, or wait' };
+        }
+        if ((mode === 'emcon' || mode === 'irst') && active === 'VIM-220') {
+            return { reason: 'VIM-220 NEEDS A ROUTE', hint: 'Shift+click two waypoints' };
         }
         if (mode === 'emcon') return { reason: 'EMCON - RADAR OFF', hint: 'R - search, X - step the mode' };
         if (mode === 'irst') return { reason: 'IRST - RADAR OFF', hint: 'Q - VIM-90, or R - radar search' };
@@ -293,10 +304,14 @@ export class FireControl {
 
     // Where the VIM-90's seeker is pointed at the rail: the radar's STT line of
     // sight while it holds a lock (the more precise cue: it has range too),
-    // otherwise the IRST's. Null with neither.
+    // otherwise the IRST's. In EMCON there is neither (the transmitter and the
+    // IRST are both down), so the seeker is uncaged along the nose: a boresight
+    // shot, which finds heat only if the pilot has pointed the ship at it.
+    // Null with no cue at all.
     private irCue(mode: Mode, ctx: ShootContext): number | null {
         const ship = ctx.ship;
         if (!ship) return null;
+        if (mode === 'emcon' && ctx.irstLockBearing == null) return ship.getDirection();
         if (mode === 'stt' && ctx.sttTrack) {
             const p = ship.getPosition();
             return Phaser.Math.RadToDeg(Math.atan2(ctx.sttTrack.pos.y - p.y, ctx.sttTrack.pos.x - p.x));

@@ -54,6 +54,8 @@ src/scenes/level1..3.ts  Mule Train (VID traffic) / Shepherd (tow a derelict,
                          live in src/audio/radioScript.json
 src/scenes/oneOnOne.ts   One versus two: the player against a two-ship hostile flight
 src/scenes/startMenu.ts  Menu, ScenarioKey ('duel' | 'occluded' | 'skirmish')
+src/scenes/cameraRig.ts  The player's view: zoom fitted to the canvas, camera led along the
+                         nose (offset PPI) so the radar cone stays on a laptop screen
 src/controller/          playerController.ts (keyboard and gamepad bindings), aiUnitController.ts (intent:
                          flies the ship; which state it is in comes from the scripted
                          doctrine or a Tactician), jevTactician.ts (Jev decision model,
@@ -112,7 +114,7 @@ src/audio/                        audioPlayer, radarVoice (BRA callouts), missil
 public/                           Sprites; audio in public/audio
 desktop/                          Electron wrapper around dist/ (main.cjs). Its own package,
                                   workspace and lockfile, so the web deploy never installs it
-docs/                             radar.md, player.md, GCI.md, gci-comms.md, SPRITE_PROMPTS.md
+docs/                             radar.md, player.md, GCI.md, gci-comms.md, video-scripts.md, SPRITE_PROMPTS.md
                                   (art prompts, and what a new hull changes on the radar)
 TO_DO.md, decision_tree.md, cowork.md   Roadmap, AI behaviour spec, design intent
 ```

@@ -51,6 +51,7 @@ import {
     RADAR_BEAM_WIDTH_DEG,
     RADAR_PULSE_LENGTH_PX,
     RADAR_DEFAULT_RANGE_PX,
+    IFF_HINT_DELAY_MS,
     IFF_MATE_PPLI_PX,
     IRST_FIELD_OF_REGARD_DEG,
     LINK_TRACK_MIN_AGE_SCANS,
@@ -286,6 +287,11 @@ export class Radar {
     }
     getMode(): Mode {
         return this.mode;
+    }
+
+    // The rated range the scope ring is drawn at (not where the pulse stops).
+    getDisplayRange(): number {
+        return this.range;
     }
 
     // Bearing (deg) of the last pulse — the live beam direction. Used by fixed
@@ -527,6 +533,21 @@ export class Radar {
     hasIffTracks(): boolean {
         return this.iffAvailable && this.isTransmitting() && this.ownerCode() !== null
             && this.trackingComputer.getTracks().length > 0;
+    }
+
+    // The scope's IFF indicator: hasIffTracks, but only once a track has been
+    // in the picture for IFF_HINT_DELAY_MS without a break. A first-scan track
+    // that fades again (noise, a clutter blip) would otherwise make the label
+    // flash on and off; any gap in the picture restarts the wait.
+    private iffTrackSince: number | null = null;
+    private iffHintReady(): boolean {
+        if (!this.hasIffTracks()) {
+            this.iffTrackSince = null;
+            return false;
+        }
+        const now = this.scene.time.now;
+        this.iffTrackSince ??= now;
+        return now - this.iffTrackSince >= IFF_HINT_DELAY_MS;
     }
 
     // Ask every track in the picture who it is (the player's I key). Returns
@@ -858,7 +879,7 @@ export class Radar {
             missileRange: this.fireControl.getActiveMissileRange(),
             jammerStatus: this.getJammerHudStatus(),
             vim220WaypointAlpha: this.fireControl.getWaypointAlpha(),
-            iffHint: this.hasIffTracks(),
+            iffHint: this.iffHintReady(),
         });
 
         // Render our own jamming cone while the jammer is running.
@@ -1084,7 +1105,7 @@ export class Radar {
             missileRange: this.fireControl.getActiveMissileRange(),
             jammerStatus: this.getJammerHudStatus(),
             vim220WaypointAlpha: this.fireControl.getWaypointAlpha(),
-            iffHint: this.hasIffTracks(),
+            iffHint: this.iffHintReady(),
         });
 
         // Render our own jamming cone while the jammer is running.
