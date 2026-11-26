@@ -48,12 +48,15 @@ See [radar.md](radar.md) for how the simulation actually works under the hood.
 | **A / D** | Turn left / right |
 | **W / S** | Throttle one setting up / down: REV → 1/3 → 2/3 → FULL |
 | **R** | Switch to **RWS** (search) |
+| **V** | Switch to **TWS** (track-while-scan) |
+| **K** | Show / hide the **receiver-video ring** (raw echo and jamming power round the ship; hidden by default, a bench instrument) |
+| **G** | Show / hide the **engineering console** (the energy budget behind each decision, and the picked contact's history; off by default) |
 | **X** | Step the radar mode: RWS → TWS → IRST → EMCON → RWS (from STT: break the lock, back to RWS) |
 | **F** | Pick the next track outward from you (a white bracket on the scope). **E** and a TWS shot go to the pick first |
 | **E** | Lock. In RWS/TWS: enter **STT** on the picked track, or else the best current track. In **IRST** mode: lock the IRST onto the heat source nearest your nose |
 | **Esc** | Break the lock: STT back to RWS; in IRST mode, drop the IRST lock |
 | **Q** | Cycle active weapon (VIM-177 → VIM-220 → VIM-90) |
-| **Space** | Fire the active weapon |
+| **Space** | Fire the active weapon. While the ship is cold (campaign start-up) it throws the next start-up switch instead; so does pad **A** and **Start** |
 | **T** | Deploy a decoy (chaff) |
 | **J** | Activate the jammer (10 s burst, 20 s cooldown) |
 | **I** | Interrogate (IFF) every track on the scope - needs at least one track |
@@ -115,9 +118,39 @@ the answer fades after about 8 s, and a friend flying inside an enemy's track
 makes the whole track read friendly. IFF never stops you firing - it is your
 call. (The story levels have no IFF.)
 
-**TWS** has no key binding — use its on-screen button. On-screen buttons next to
-the ship mirror the mode and fire controls, and the speed buttons (1/3, 2/3,
-FULL, REV) set throttle — REV is slow astern, the landing setting.
+**Escort (wingman).** In the ESCORT scene you lead a two-ship element: a friendly AI
+wing flies on your right and the two of you share a datalink. Your wing is a
+friend on the link, not a contact: it is drawn as a hollow blue circle, your radar
+will not lock it and your RWR does not warn of its radar, and its missiles
+never come at you. It takes whatever your radar or its own shows and fires from
+its station; it does not fly off to the fight. The link is *position only*: a
+hostile that gets inside your wing's gate reads as your wing (a blue circle, not a contact) on
+your scope, so a contact that stops being one next to your wing is not
+necessarily dead. And the link says nothing about the hauler crossing your nose - that is a
+plain contact until you press **I** and its transponder answers. Do that before
+you shoot anything that crosses your nose. Every other scene has no wingman and no link.
+
+On-screen buttons next to the ship mirror the mode and fire controls, and the
+speed buttons (1/3, 2/3, FULL, REV) set throttle — REV is slow astern, the
+landing setting.
+
+### Reading the scope
+
+- **Velocity vector.** On the track you have picked (**F**) or locked, and once
+  it is confirmed, the vector's length follows the contact's speed: a fast
+  contact draws a long line, a slow one a short stub. Every other contact keeps
+  a fixed-length stub that only says which way it is heading.
+- **CLOSING / OPENING / STATION** next to the picked or locked track: whether
+  the range between you and it is shrinking, growing, or steady, counting your
+  own speed as well as its.
+- **Chaff count.** Amber dots and a number above the RWR: the clouds you have
+  left (**T**).
+- **ASPECT** line above the RWR, only while something is painting you: which
+  face you are showing the bearing the RWR hears it from - HOT (nose-on, the
+  biggest echo), FLANKING, BEAMING (side-on, which is also what a search radar's
+  Doppler notch hides in clutter) or COLD (tail-on) - and the angle between your
+  nose and that bearing. It uses the RWR's bearing alone, as a real pilot's
+  would: not where the enemy actually is.
 
 ## Landing and collisions
 
@@ -168,6 +201,12 @@ search picture. In clear space the filter is not in, so beaming alone does
 nothing; and a close enough radar still burns through the notch. An STT lock
 does not use the filter.
 
+The **Scree** scenario is built on this. In front of a rock a fighter that beams
+you is on your scope about 10 % of the time at 320 px and 28 % at 200 px, against
+70-97 % for one at 45 degrees or nose-on. Inside about 130 px it burns through (75 %,
+though still too weak to mature into a confirmed track). The other answer is to
+stop searching: a pilot only beams a radar he can hear.
+
 ## Jammer (active deception)
 
 Press **J** to fire up the jammer for **10 seconds**; it then needs **20 seconds**
@@ -185,10 +224,12 @@ A few things to keep in mind:
 
 - **Point the cone at the threat.** The jammer only works against radars in the
   20° arc in front of you — turn to keep the threat boxed in.
-- **It won't fake an STT lock.** A radar that has already locked you (pouring all
-  its energy into one beam) is too strong to spoof — but jamming can still
-  *flicker* the return and, with luck, **break the lock**. Combine it with chaff
-  (**T**) for the best chance.
+- **It won't fake an STT lock, but it can break one.** A locked radar cannot be
+  shown a ghost, but your burst drowns your echo in its beam. Nose-on and beyond
+  about 400 px the lock usually **breaks within a few seconds**; inside about
+  300 px the echo **burns through** and the lock holds, so use chaff (**T**) or
+  terrain there. Showing your broadside makes you a bigger echo and helps the
+  lock. Enemies can do the same to your lock: close in before you shoot.
 - **Mind the cooldown.** Ten seconds on, then a forced wait — don't waste a burst
   before the threat is actually looking at you.
 
@@ -228,7 +269,9 @@ A few things to keep in mind:
 5. The missile flies the waypoints / its assigned track until its own radar
    activates — it arms by closing range, so there is no countdown; the cone
    readout shows **RADAR ACTIVE** once the seeker is up. After that the
-   missile homes itself; you can break off.
+   missile homes itself; you can break off. Break off earlier and it still flies
+   to where your radar last saw the target and searches there, which is less
+   likely to find one that has moved.
 
 ### With the VIM-90 (IR — short range, silent)
 1. Get a cue. Either lock it with the radar (**E**, STT), or step the mode

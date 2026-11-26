@@ -26,3 +26,15 @@ export const missileSettings = {
         ACTIVE_RADAR_AZIMUTH: 30
     }
 }
+
+// The interceptor's weapons: a lean rack of radar missiles and two heat
+// seekers for the silent shot (the VIM-90 needs no emission to fire, so the
+// target's RWR hears nothing). Own constant: it is a hull's loadout, not the
+// cruiser's.
+export const interceptorSettings = {
+    LOADOUT: {
+        'VIM-177': { load: 2, active: true },
+        'VIM-220': { load: 2, active: false },
+        'VIM-90': { load: 2, active: false },
+    },
+};

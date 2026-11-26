@@ -68,7 +68,9 @@ export type GuidanceContext = {
 export class MissileGuidance {
   private ageTimer = 0;
 
-  update(missiles: Missile[], delta: number, ctx: GuidanceContext): Missile[] {
+  // `onBurnout` hears of a round just before it is destroyed for running out of
+  // motor (fire control turns it into the lost-missile event).
+  update(missiles: Missile[], delta: number, ctx: GuidanceContext, onBurnout?: (missile: Missile) => void): Missile[] {
     profileStart('missileGuidance_update');
     // Age missiles once per real second regardless of frame rate.
     this.ageTimer += delta;
@@ -79,6 +81,7 @@ export class MissileGuidance {
       live = live.filter(m => {
         m.missileAge++;
       if (m.missileAge > m.missileBurnTime) {
+          onBurnout?.(m);
           m.destroy();
           return false;
         }
@@ -186,7 +189,8 @@ export class MissileGuidance {
   //   3. With the seeker live, let the missile radar search (RWS) and track
   //      (STT); home on whatever it locks. If it is active but searching, keep
   //      flying the commanded heading (WP2 leg, else the assigned track).
-  //   4. Otherwise fly the assigned TWS track (mid-course) by pure pursuit.
+  //   4. Otherwise fly the assigned TWS track (mid-course) by pure pursuit, or
+  //      the last position it was given once the track is gone.
   private guideActiveRadar(missile: ActiveRadarMissile, delta: number, ctx: GuidanceContext): { x: number; y: number } | null {
     const from = { x: missile.x, y: missile.y };
 
@@ -247,24 +251,29 @@ export class MissileGuidance {
 
   // The track a VIM-220 is being steered onto this frame.
   //
-  // A launch on remote is updated from the link, matched by the flight mate's
-  // track number. That number is not a lasting identity: the mate's radar
-  // renumbers when it leaves and re-enters STT (a VIM-177 lock collapses its
-  // picture to the one track) or drops and re-forms the track. So when the
-  // number is gone the missile re-associates, once, with the link track nearest
-  // where the target last was - the same distance gate the flight uses to say
-  // two reports are one target - and takes its new number. With nothing near, it
-  // flies to that last position rather than straight on: the seeker comes up
-  // there, as it would for a missile whose launching radar had gone quiet.
+  // While the launcher holds the track (or the link reports it) the missile is
+  // updated from it. When the updates stop - the launcher went to EMCON, turned
+  // its cone away, was shot down - the round does not know its target is lost,
+  // only that the uplink is quiet: it flies on to the last position it was given
+  // and its seeker comes up there, searching ahead. Arriving with nothing locked
+  // it keeps its heading, rather than circling an empty point.
+  //
+  // A launch on remote is matched by the flight mate's track number. That number
+  // is not a lasting identity: the mate's radar renumbers when it leaves and
+  // re-enters STT (a VIM-177 lock collapses its picture to the one track) or
+  // drops and re-forms the track. So when the number is gone the missile
+  // re-associates, once, with the link track nearest where the target last was -
+  // the same distance gate the flight uses to say two reports are one target -
+  // and takes its new number.
   private assignedTrack(missile: ActiveRadarMissile, ctx: GuidanceContext): Track | null {
     if (missile.targetId === undefined) return null;
-    if (!missile.targetViaLink) return ctx.tracks.find(t => t.id === missile.targetId) ?? null;
 
-    let track = ctx.remoteTracks.find(t => t.id === missile.targetId) ?? null;
-    if (!track && missile.linkAimPos && !missile.linkRebound) {
-      const aim = missile.linkAimPos;
+    const source = missile.targetViaLink ? ctx.remoteTracks : ctx.tracks;
+    let track = source.find(t => t.id === missile.targetId) ?? null;
+    if (!track && missile.targetViaLink && missile.aimPos && !missile.linkRebound) {
+      const aim = missile.aimPos;
       let nearestPx = LINK_TRACK_CORRELATION_PX;
-      for (const candidate of ctx.remoteTracks) {
+      for (const candidate of source) {
         const px = Phaser.Math.Distance.Between(candidate.pos.x, candidate.pos.y, aim.x, aim.y);
         if (px <= nearestPx) { track = candidate; nearestPx = px; }
       }
@@ -274,13 +283,18 @@ export class MissileGuidance {
       }
     }
     if (track) {
-      missile.linkAimPos = { x: track.pos.x, y: track.pos.y };
+      missile.aimPos = { x: track.pos.x, y: track.pos.y };
       return track;
     }
-    // Lost on the link: a stand-in track at the last position, nothing more.
-    return missile.linkAimPos
-      ? { id: missile.targetId, pos: { ...missile.linkAimPos }, dist: 0, dir: 0, speed: 0, age: 0, lastUpdate: 0, confidence: 0, history: [] }
-      : null;
+    // No updates: a stand-in track at the last position, nothing more.
+    const aim = missile.aimPos;
+    if (!aim) return null;
+    if (missile.missileRadar.isActive()
+      && Phaser.Math.Distance.Between(missile.x, missile.y, aim.x, aim.y) <= VIM220_WAYPOINT_REACHED_DISTANCE_PX) {
+      missile.aimPos = undefined;
+      return null;
+    }
+    return { id: missile.targetId, pos: { ...aim }, dist: 0, dir: 0, speed: 0, age: 0, lastUpdate: 0, confidence: 0, history: [] };
   }
 
   // Fly to the route's first waypoint. Flips `reachedFirst` on arrival (which

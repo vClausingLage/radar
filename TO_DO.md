@@ -12,6 +12,8 @@ flanking beaming etc RIGHT? -> test!
 
 # To Dos
 
+- Open work beyond this file: `docs/improvement-ideas.md` (AI behaviour,
+  player feedback, GCI, content arc — checklisted with owners and build order)
 - Clutter: no carrier phase yet - Doppler is read off the Matter body, not
   measured from a pulse train. (CFAR, MTI and the Doppler notch are done.)
 - move visibility material etc and other atributes to group instead of the objects themselves

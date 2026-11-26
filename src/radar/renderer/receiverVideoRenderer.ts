@@ -19,6 +19,11 @@ import {
 
 const BIN_COUNT = Math.round(360 / RECEIVER_VIDEO_BIN_DEG);
 
+// The scene event the player's K key emits (PlayerController). The ring is a
+// bench instrument, not part of the default scope: its dB figures have no
+// legend and a pilot flying by the cone should not be asked to read them.
+export const RECEIVER_VIDEO_TOGGLE_EVENT = 'receiver-video-toggle';
+
 // The single-look signal at which detectionProbability (data/signalPath.ts)
 // gives even odds: Pfa^(1 / (1 + s)) = 0.5. The detector really decides on
 // a whole dwell's integrated signal, so this is a guide line, not a wall.
@@ -53,16 +58,46 @@ export class ReceiverVideoRenderer {
   private contest: JammingContest | null = null;
   // Noise power per bin, carried frame to frame by the persistence factor.
   private noise = new Float32Array(BIN_COUNT).fill(1);
-  private floorLabel: Phaser.GameObjects.Text;
-  private evenOddsLabel: Phaser.GameObjects.Text;
-  private contestLabel: Phaser.GameObjects.Text;
+  // Off by default (toggled with K). The labels are built the first time the
+  // ring is shown, not at construction: a Phaser Text draws from Math.random
+  // as it is built, so three unused ones in every scene would shift the seeded
+  // test dice for a ring nobody asked to see.
+  private shown = false;
+  private floorLabel: Phaser.GameObjects.Text | null = null;
+  private evenOddsLabel: Phaser.GameObjects.Text | null = null;
+  private contestLabel: Phaser.GameObjects.Text | null = null;
 
-  constructor(scene: Phaser.Scene) {
+  constructor(private scene: Phaser.Scene) {
+    scene.events.on(RECEIVER_VIDEO_TOGGLE_EVENT, this.toggle, this);
+  }
+
+  isShown(): boolean {
+    return this.shown;
+  }
+
+  toggle(): void {
+    this.setShown(!this.shown);
+  }
+
+  setShown(shown: boolean): void {
+    this.shown = shown;
+    if (shown) this.ensureLabels();
+    else this.hideLabels();
+  }
+
+  private ensureLabels(): void {
+    if (this.floorLabel) return;
     const style = { font: '11px Courier', color: '#00ff00' };
-    this.floorLabel = scene.add.text(0, 0, 'NOISE 0 dB', style).setAlpha(0.6);
-    this.evenOddsLabel = scene.add.text(0, 0, '', { ...style, color: '#ffbf00' }).setAlpha(0.6);
+    this.floorLabel = this.scene.add.text(0, 0, 'NOISE 0 dB', style).setAlpha(0.6);
+    this.evenOddsLabel = this.scene.add.text(0, 0, '', { ...style, color: '#ffbf00' }).setAlpha(0.6);
     this.evenOddsLabel.setText(`Pd 50% ${ReceiverVideoRenderer.toDb(EVEN_ODDS_SIGNAL).toFixed(1)} dB`);
-    this.contestLabel = scene.add.text(0, 0, '', { ...style, align: 'center' }).setOrigin(0.5).setVisible(false);
+    this.contestLabel = this.scene.add.text(0, 0, '', { ...style, align: 'center' }).setOrigin(0.5).setVisible(false);
+  }
+
+  private hideLabels(): void {
+    this.floorLabel?.setVisible(false);
+    this.evenOddsLabel?.setVisible(false);
+    this.contestLabel?.setVisible(false);
   }
 
   // Replace the picture with what the receiver measured this sweep (or this
@@ -89,8 +124,10 @@ export class ReceiverVideoRenderer {
 
   // Print one sweep's received energy to the console: every echo, its
   // bearing, range and power against the noise floor, and the jamming
-  // contest if one was run.
+  // contest if one was run. A bench aid: only with the ring shown, and never
+  // in a shipped build.
   printSweep(signals: ReceivedSignal[], contest: JammingContest | null = null): void {
+    if (!import.meta.env.DEV || !this.shown) return;
     if (contest) console.log(`[receiver] jammer: ${ReceiverVideoRenderer.describeContest(contest).join('  ')}`);
     if (signals.length === 0) {
       console.log('[receiver] sweep: no echoes — noise only');
@@ -117,6 +154,10 @@ export class ReceiverVideoRenderer {
     ownerPos: Vector2,
     listening: { centreDeg: number; widthDeg: number } | null = null,
   ): void {
+    if (!this.shown) return;
+    this.ensureLabels();
+    this.floorLabel?.setVisible(true);
+    this.evenOddsLabel?.setVisible(true);
     // Reference circles: the noise floor and the even-odds detection level.
     const evenOddsRadius = ReceiverVideoRenderer.radiusAt(ReceiverVideoRenderer.toDb(EVEN_ODDS_SIGNAL));
     graphics.lineStyle(1, 0x00ff00, 0.2);
@@ -149,20 +190,22 @@ export class ReceiverVideoRenderer {
 
     // Labels sit just off the circles' north-east points and ride with the ship.
     const labelRad = Phaser.Math.DegToRad(-45);
-    this.floorLabel.setPosition(
+    this.floorLabel?.setPosition(
       ownerPos.x + Math.cos(labelRad) * RECEIVER_VIDEO_RADIUS_PX + 4,
       ownerPos.y + Math.sin(labelRad) * RECEIVER_VIDEO_RADIUS_PX,
     );
-    this.evenOddsLabel.setPosition(
+    this.evenOddsLabel?.setPosition(
       ownerPos.x + Math.cos(labelRad) * evenOddsRadius + 4,
       ownerPos.y + Math.sin(labelRad) * evenOddsRadius - 12,
     );
   }
 
   destroy(): void {
-    this.floorLabel.destroy();
-    this.evenOddsLabel.destroy();
-    this.contestLabel.destroy();
+    this.scene.events.off(RECEIVER_VIDEO_TOGGLE_EVENT, this.toggle, this);
+    this.floorLabel?.destroy();
+    this.evenOddsLabel?.destroy();
+    this.contestLabel?.destroy();
+    this.floorLabel = this.evenOddsLabel = this.contestLabel = null;
   }
 
   // The jammer's lobe in red over the bins its burst covers (noise + J, on
@@ -170,8 +213,8 @@ export class ReceiverVideoRenderer {
   // while a deception is winning — a magenta tick where it put the contact.
   private renderContest(graphics: Phaser.GameObjects.Graphics, ownerPos: Vector2): void {
     const contest = this.contest;
-    this.contestLabel.setVisible(contest !== null);
-    if (!contest) return;
+    this.contestLabel?.setVisible(contest !== null);
+    if (!contest || !this.contestLabel) return;
 
     // The lobe is a contiguous run of bins, but it may straddle the 0°/360°
     // seam: walk it from the bin after the last empty one so it is drawn as

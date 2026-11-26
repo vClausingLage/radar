@@ -5,6 +5,7 @@ import { Asteroid } from '../entities/asteroid';
 import { PlayerShip, Target } from '../entities/ship';
 import { Flight } from '../controller/flight';
 import { AiUnitController } from '../controller/aiUnitController';
+import type { Archetype } from '../controller/pilot';
 import { targetShipSettings } from '../settings';
 
 // The scene the in-game radar tests run in.
@@ -108,7 +109,7 @@ export class TestScene extends Game {
 
     // A free-flying scripted cruiser at an absolute world position, with its
     // brain on: it patrols, tracks, shoots. For tests about what AI ships do to
-    // each other. Scripted, never Jev.
+    // each other.
     spawnAiShip(opts: {
         x: number;
         y: number;
@@ -116,7 +117,7 @@ export class TestScene extends Game {
         speed: number;
         side?: 'hostile' | 'friendly';
     }): Target {
-        const ship = this.add.target({ ...opts, type: 'cruiser', brain: 'scripted' });
+        const ship = this.add.target({ ...opts, type: 'cruiser' });
         this.targets.push(ship);
         return ship;
     }
@@ -133,14 +134,16 @@ export class TestScene extends Game {
         speed: number;
         wingSide?: 1 | -1;
         inert?: boolean;
+        // The plan the pair flies; the hunter's unless a test is about another.
+        archetype?: Archetype;
     }): Flight {
         const flight = this.add.flight({
             x: opts.x,
             y: opts.y,
             direction: opts.direction,
             speed: opts.speed,
-            brain: 'scripted',
             wingSide: opts.wingSide,
+            archetype: opts.archetype ?? 'hunter',
         });
         if (opts.inert) {
             for (const ship of flight.members()) {
@@ -154,15 +157,26 @@ export class TestScene extends Game {
         return flight;
     }
 
+    // The player's escort (J.2): a friendly scripted wingman on the player's
+    // wing, both on one datalink. The player holds station in the test scene,
+    // so the wing settles on a fixed station beside it.
+    spawnEscort(opts: { speed?: number; wingSide?: 1 | -1 } = {}): Flight<PlayerShip> {
+        const player = this.player;
+        if (!player) throw new Error('TestScene: no player to escort');
+        const escort = this.add.escort({ player, speed: opts.speed ?? 0.1, wingSide: opts.wingSide });
+        this.targets.push(escort.wing);
+        return escort;
+    }
+
     // Give an inert flight its scripted brains back, mid-test. A flight spawned
     // inert holds still with its radars where the test put them, so a picture
     // can be built to the test's liking; arming it then starts the doctrine
-    // from that picture instead of racing it. Scripted, never Jev.
-    armFlight(flight: Flight): void {
+    // from that picture instead of racing it.
+    armFlight(flight: Flight, archetype: Archetype = 'hunter'): void {
         const roles: [Target, 'lead' | 'wing'][] = [[flight.lead, 'lead'], [flight.wing, 'wing']];
         for (const [ship, role] of roles) {
             const controller = new AiUnitController({
-                scene: this, ship, turnRate: targetShipSettings.TURN_RATE_CRUISER, radar: ship.radar, activity: 'active',
+                scene: this, ship, turnRate: targetShipSettings.TURN_RATE_CRUISER, radar: ship.radar, activity: 'active', archetype,
             });
             ship.setController(controller);
             controller.joinFlight(flight, role);

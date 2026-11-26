@@ -54,6 +54,15 @@ to match.
 2. **Hostile fighter** (new, about 70x70): "angular aggressive space fighter, narrow
    dart hull, swept fins, red sensor glow, clearly different silhouette from a round
    ship". Today friend and foe share one picture.
+   **In the game:** `interceptor.png` (66x34, nose +x), generated with Sprixen, then cropped
+   and fitted to the hull the placeholder had (extents within a pixel), its outline traced
+   into `INTERCEPTOR_OUTLINE` in `spriteOutlines.ts`. The old dart measured about 0.44 of the
+   cruiser's presented cross-section nose-on and tail-on, 0.83 vs 0.92 broadside; not
+   re-measured on the new outline.
+   A replacement must keep the silhouette's width and length, or re-trace the outline
+   (`node tools/traceOutline.js public/interceptor.png 1 0.5`), move the exhaust
+   nozzles in `exhaust.ts`, and re-run `hullTests`, since the hull's detection range
+   is its outline.
 3. **Cargo hauler** (`cargo.png`, 166x70): "long modular freighter, rows of cargo
    containers on a central spine, twin rear engines, blue forward sensor".
 4. **Missile, short range** (`missile.png`, 30x14): "slim space missile, grey body,

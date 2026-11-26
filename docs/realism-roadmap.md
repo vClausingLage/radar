@@ -466,10 +466,15 @@ distinct contacts or chaff clouds cannot gang up as one overpowering echo).
   rewrites a sweep out at the ring and is powerless against a close or large
   contact. No new tunable: the contest is decided entirely by
   `JAMMER_POWER` and geometry.
-- **STT**: the flat `JAMMER_STT_DEGRADE_PROB` becomes the *ceiling*, scaled by
-  `min(J/S, 1)` per frame — a lock whose concentrated beam has signal to burn
-  shrugs the jammer off; one held far out or on a small hull degrades toward
-  the ceiling as it loses the same contest.
+- **STT**: the burst is noise in the staring beam, which gathers it with its
+  receive gain (once, against twice for the echo). It lifts the floor to
+  `1 + JAMMER_MASKING_FACTOR × J` and the echo is read off the detection curve
+  against that (`jammedDetectionProbability`). The first version gave the burst
+  no antenna gain and capped the swallow chance at 0.5, so J/S was ~0.05 at
+  450 px and 45 misses in a row could not happen: it never broke a lock. Over
+  four seeds a full burst on a nose-on drone left the lock standing 4/4 at 210
+  and 280 px and 2/4 at 350, and broke it 3/4 at 385 and 4/4 at 420 px and out.
+  The sweep contest above still has no receive gain.
 - **The victim knows** (`registerJammingStrobes`): a jamming burst is itself a
   loud emission, heard one-way regardless of the contest — a jammer that
   cannot fool the radar is still being heard by it. The victim's RWR records

@@ -18,6 +18,12 @@ export class AudioPlayer {
     return this.playing;
   }
 
+  // Whether a clip was loaded (not every callout has been recorded yet): lets a
+  // caller pick a fallback phrase instead of playing a gap.
+  hasClip(key: string): boolean {
+    return this.scene.cache.audio.exists(key);
+  }
+
   // Attempt to play a message built from the given clip keys, in order. Returns
   // false (and plays nothing) if a message is already playing or the cooldown
   // has not yet elapsed. `onComplete` fires once the last clip has finished —
@@ -30,7 +36,8 @@ export class AudioPlayer {
 
     this.lastMessageAt = now;
     this.playing = true;
-    console.info(`AudioPlayer: playing message ${keys.join(', ')}`);
+    // Developer chatter only: a shipped build says nothing on every voice line.
+    if (import.meta.env.DEV) console.info(`AudioPlayer: playing message ${keys.join(', ')}`);
     this.playClip(keys, 0, onComplete);
     return true;
   }

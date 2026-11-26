@@ -153,8 +153,36 @@ export const CARGO_OUTLINE: Vector2[] = [
     { x: 75, y: 2 },
 ];
 
+// The hostile fighter: a narrow dart, nose right, 66x34. Its presented area is
+// far smaller than the cruiser's round hull from every aspect, and nose-on it
+// is a sliver - the radar sees a long thin hull as small until it turns
+// broadside. (docs/SPRITE_PROMPTS.md.)
+//   node tools/traceOutline.js public/interceptor.png 1 0.5
+export const INTERCEPTOR_OUTLINE: Vector2[] = [
+    { x: 7, y: 1 },
+    { x: 12, y: 1 },
+    { x: 22, y: 9 },
+    { x: 57, y: 13 },
+    { x: 63, y: 15 },
+    { x: 63, y: 17 },
+    { x: 22, y: 23 },
+    { x: 13, y: 30 },
+    { x: 8, y: 31 },
+    { x: 7, y: 30 },
+    { x: 10, y: 24 },
+    { x: 2, y: 21 },
+    { x: 2, y: 19 },
+    { x: 6, y: 17 },
+    { x: 6, y: 15 },
+    { x: 2, y: 13 },
+    { x: 2, y: 11 },
+    { x: 10, y: 8 },
+    { x: 7, y: 2 },
+];
+
 // Hull outline by ship texture key, for Ship to fit its body from.
 export const SHIP_OUTLINES: Record<string, Vector2[]> = {
     ship: SHIP_OUTLINE,
     cargo: CARGO_OUTLINE,
+    interceptor: INTERCEPTOR_OUTLINE,
 };

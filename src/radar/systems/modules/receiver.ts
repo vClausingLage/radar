@@ -1,5 +1,5 @@
 import Phaser from 'phaser';
-import { BeamHit, RadarReturn, ReceivedSignal } from '../../data/radarReturn';
+import { BeamHit, HitDecision, RadarReturn, ReceivedSignal } from '../../data/radarReturn';
 import { Vector2 } from '../../../types';
 import {
   RADAR_BEAM_WIDTH_DEG,
@@ -9,6 +9,7 @@ import {
 import { JammerError } from './jammer';
 import { GasVolume } from '../../data/types';
 import {
+  detectionProbability,
   gasTransmission,
   isDetected,
   measurementJitterPx,
@@ -144,6 +145,12 @@ export class Receiver {
   // radial speed (CfarDetector.notchGain). It acts before integration, as a
   // filter in the signal chain does — a notched hull simply brings less back —
   // and defaults to passing everything, for a caller without a clutter filter.
+  //
+  // `report`, when given, is handed each group's verdict with the factors it
+  // was made of (HitDecision) — the engineering console's receiver lines. It
+  // only reads numbers the decision already used: the same draws are made in
+  // the same order whether or not anybody listens, and a caller with no
+  // listener passes nothing and pays for nothing.
   processHits(
     hits: BeamHit[],
     ownerPos: Vector2,
@@ -151,6 +158,7 @@ export class Receiver {
     gain: number = 1,
     localNoiseFloor: (point: Vector2) => number = () => 1,
     clutterFilter: (point: { x: number; y: number }, radialSpeed: number) => number = () => 1,
+    report?: (decision: HitDecision) => void,
   ): RadarReturn[] {
     const returns: RadarReturn[] = [];
 
@@ -183,12 +191,15 @@ export class Receiver {
       let weightedY = 0;
       let weightedRange = 0;
       let weightedAngle = 0;
+      // Before the notch, kept only for the report.
+      let unfilteredSignal = 0;
       for (const hit of group) {
         const dx = hit.point.x - ownerPos.x;
         const dy = hit.point.y - ownerPos.y;
         const range = Math.hypot(dx, dy);
-        const signal = this.echoSignal(range, ratedRange, hit, gain)
-          * clutterFilter(hit.point, hit.radialSpeed);
+        const echo = this.echoSignal(range, ratedRange, hit, gain);
+        const signal = echo * clutterFilter(hit.point, hit.radialSpeed);
+        if (report) unfilteredSignal += echo;
         totalSignal += signal;
         weightedX += hit.point.x * signal;
         weightedY += hit.point.y * signal;
@@ -201,9 +212,26 @@ export class Receiver {
 
       // CFAR: a target sitting against a rock or inside a gas cloud is judged
       // against a locally raised floor, not the flat one everywhere else.
-      const judgedSignal = effectiveSignal * scintillation
-        / localNoiseFloor(this.groupCentre(group));
-      if (!isDetected(judgedSignal)) continue;
+      const floor = localNoiseFloor(this.groupCentre(group));
+      const judgedSignal = effectiveSignal * scintillation / floor;
+      const detected = isDetected(judgedSignal);
+      if (report) {
+        const exponent = Math.pow(group.length, RADAR_INTEGRATION_GAIN_EXPONENT);
+        const echo = unfilteredSignal / exponent;
+        report({
+          rangePx: weightedRange / (totalSignal || 1),
+          bearingDeg: weightedAngle / (totalSignal || 1),
+          hits: group.length,
+          echo,
+          notch: echo > 0 ? effectiveSignal / echo : 1,
+          scintillation,
+          floor,
+          judged: judgedSignal,
+          pd: detectionProbability(judgedSignal),
+          detected,
+        });
+      }
+      if (!detected) continue;
 
       returns.push(this.jitteredReturn(
         ownerPos,

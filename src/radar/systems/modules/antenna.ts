@@ -26,6 +26,11 @@ export class Antenna {
     // always 0 — has something to measure against for the antenna that
     // actually answers it, without every caller having to track it itself.
     protected lastDirection: number = 0;
+    // How far the dish trailed its command at the end of the last trackTo(),
+    // and whether the servo was at its slew limit to get there. The dish's
+    // truth, read by whoever narrates a lock; nothing in the sim depends on it.
+    protected servoLagDeg: number = 0;
+    protected servoSaturated: boolean = false;
 
     update(mode: Mode, shipDirection: number): { direction: number; sweepComplete: boolean } {
         // Dome: a fixed dish spinning continuously through a full circle, rather
@@ -79,12 +84,16 @@ export class Antenna {
         if (this.trackDirection === null) {
             this.trackDirection = commandedDirection;
             this.lastDirection = this.trackDirection;
+            this.servoLagDeg = 0;
+            this.servoSaturated = false;
             return this.trackDirection;
         }
 
         const maxStep = ANTENNA_SLEW_RATE_DEG_PER_SEC * (deltaMs / 1000);
         const error = Phaser.Math.Angle.WrapDegrees(commandedDirection - this.trackDirection);
         const step = Phaser.Math.Clamp(error, -maxStep, maxStep);
+        this.servoSaturated = Math.abs(error) > maxStep;
+        this.servoLagDeg = Math.abs(error - step);
 
         this.trackDirection = Phaser.Math.Angle.WrapDegrees(this.trackDirection + step);
         this.lastDirection = this.trackDirection;
@@ -94,6 +103,22 @@ export class Antenna {
     // Release the dish from track, so the next designation re-acquires.
     resetTracking(): void {
         this.trackDirection = null;
+        this.servoLagDeg = 0;
+        this.servoSaturated = false;
+    }
+
+    // Degrees the dish trailed the commanded bearing after the last trackTo():
+    // the part of the command the servo could not cover in one step. Beyond
+    // half the tracking beamwidth the target is leaving the beam.
+    trackLagDeg(): number {
+        return this.servoLagDeg;
+    }
+
+    // True while the last trackTo() was clamped to the slew rate: the target's
+    // bearing rate beat ANTENNA_SLEW_RATE_DEG_PER_SEC. Always false for an
+    // array, which has no servo to saturate.
+    isServoSaturated(): boolean {
+        return this.servoSaturated;
     }
 
     public getAzimuth(mode: Mode): number {

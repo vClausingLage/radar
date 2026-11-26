@@ -1,6 +1,7 @@
 import Phaser from "phaser";
 import { PlayerShip } from "../entities/ship";
 import { gamepadSettings, landingSettings, playerShipSettings } from "../settings";
+import { RECEIVER_VIDEO_TOGGLE_EVENT } from "../radar/renderer/receiverVideoRenderer";
 
 // The browser's standard gamepad layout, which the Steam Deck's controls report.
 const PAD = Phaser.Input.Gamepad.Configs.XBOX_360;
@@ -12,6 +13,11 @@ export class PlayerController {
   // Set while the ship is cold: no power for the radar, weapons, chaff or
   // jammer either. A key for any of them does nothing until the crew is done.
   private systemsLocked = false;
+  // What the fire button does while the ship is cold: throw the next startup
+  // switch (set by the scene that runs the procedure). A cold ship has nothing
+  // to fire, so the key is free to be the keyboard and pad's way through the
+  // drill, the switches themselves being mouse targets.
+  private coldStartAction: (() => void) | null = null;
 
   // The ship is there to be commanded, and has the power to do it.
   private canOperate(): boolean {
@@ -39,7 +45,19 @@ export class PlayerController {
     if (!this.canOperate()) return;
     this.ship.radar.enterRws();
   };
-  // T → deploy a decoy (chaff). TWS remains available via its on-screen button.
+  // V → TWS (track-while-scan), the key R and E's neighbour for the mode that
+  // had only an on-screen button.
+  private onKeyDownV = () => {
+    if (!this.canOperate()) return;
+    this.ship.radar.enterTws();
+  };
+  // K → show or hide the receiver-video ring (a bench instrument, off by
+  // default). The ring owns its own state; the key just says "toggle".
+  private onKeyDownK = () => {
+    if (!this.ship.active || !this.ship.scene) return;
+    this.scene.events.emit(RECEIVER_VIDEO_TOGGLE_EVENT);
+  };
+  // T → deploy a decoy (chaff). 
   private onKeyDownT = () => {
     if (!this.canOperate()) return;
     this.ship.deployDecoy();
@@ -89,6 +107,10 @@ export class PlayerController {
   // ── Weapons ───────────────────────────────────────────────────────────
   // Space → fire (VIM-177 requires STT lock)
   private onKeyDownSpace = () => {
+    if (this.systemsLocked && this.coldStartAction) {
+      this.coldStartAction();
+      return;
+    }
     if (!this.canOperate()) return;
     this.ship.radar.shoot();
   };
@@ -169,6 +191,12 @@ export class PlayerController {
     this.systemsLocked = locked;
   }
 
+  // The cold-start procedure's "throw the next switch", or null when there is
+  // none. Only acts while the systems are locked (see onKeyDownSpace).
+  setColdStartAction(action: (() => void) | null): void {
+    this.coldStartAction = action;
+  }
+
   // L2 is an analog trigger and Phaser only counts a button as down at full
   // travel. Pads come and go between frames, so each one is set as it is seen.
   private softenThrottleTrigger(): void {
@@ -198,6 +226,8 @@ export class PlayerController {
     kb?.on('keydown-E', this.onKeyDownE);
     kb?.on('keydown-R', this.onKeyDownR);
     kb?.on('keydown-T', this.onKeyDownT);
+    kb?.on('keydown-V', this.onKeyDownV);
+    kb?.on('keydown-K', this.onKeyDownK);
     kb?.on('keydown-ESC', this.onKeyDownEsc);
     kb?.on('keydown-Q', this.onKeyDownQ);
     kb?.on('keydown-ONE', this.onKeyDown1);
@@ -226,6 +256,8 @@ export class PlayerController {
     kb?.off('keydown-E', this.onKeyDownE);
     kb?.off('keydown-R', this.onKeyDownR);
     kb?.off('keydown-T', this.onKeyDownT);
+    kb?.off('keydown-V', this.onKeyDownV);
+    kb?.off('keydown-K', this.onKeyDownK);
     kb?.off('keydown-ESC', this.onKeyDownEsc);
     kb?.off('keydown-Q', this.onKeyDownQ);
     kb?.off('keydown-ONE', this.onKeyDown1);

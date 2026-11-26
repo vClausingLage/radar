@@ -17,12 +17,22 @@ const RANGE_MAX_PX = 1000;
 // confidence (and a stable velocity for the aspect call) before being read out.
 const CONTACT_MIN_AGE = 2;
 
+// Confidence tiers (Track.confidence rises each scan the hull is re-detected
+// and decays on a miss): below this the track is a young or flickering one -
+// "radar contact", possibly a false alarm; at or above it the tracker
+// believes it - "track confirmed". Saying both makes the false-alarm
+// machinery audible instead of hiding it behind the one-call throttle.
+const CONTACT_CONFIRMED_CONFIDENCE = 0.75;
+
+type Tier = 'unconfirmed' | 'confirmed';
+
 // Builds and fires "new radar contact" radio calls for the PLAYER ship's radar.
 // Each newly-formed track is announced once — "new radar contact, bra <bearing>
 // <range> <aspect>" — stitched from the clips in public/audio. The AudioPlayer's
 // lock + cooldown keep it from spamming when several contacts appear at once.
 export class RadarVoice {
-  private announced = new Set<number>();
+  // The highest tier already spoken for each live track.
+  private announced = new Map<number, Tier>();
 
   constructor(private readonly audio: AudioPlayer) {}
 
@@ -32,27 +42,35 @@ export class RadarVoice {
   update(player: PlayerShip): void {
     const tracks = player.radar.getTracks();
     const liveIds = new Set<number>();
-    let pending: Track | null = null;
+    let pending: { track: Track; tier: Tier } | null = null;
+
+    // Tiering needs both new lead-in phrases recorded; without them every
+    // contact is read out once, as before.
+    const tiered = this.audio.hasClip('plr-radar-contact') && this.audio.hasClip('plr-track-confirmed');
 
     for (const track of tracks) {
       liveIds.add(track.id);
       // Wait until the track has matured (age > 2) before reading it out.
-      if (!pending && track.age > CONTACT_MIN_AGE && !this.announced.has(track.id)) {
-        pending = track;
-      }
+      if (pending || track.age <= CONTACT_MIN_AGE) continue;
+      const spoken = this.announced.get(track.id);
+      const tier: Tier = !tiered || track.confidence >= CONTACT_CONFIRMED_CONFIDENCE ? 'confirmed' : 'unconfirmed';
+      // Speak a tier once; a track heard as "contact" is heard again when it
+      // is confirmed, but a confirmed one never goes back to "contact".
+      if (spoken === 'confirmed' || (spoken === 'unconfirmed' && tier === 'unconfirmed')) continue;
+      pending = { track, tier };
     }
 
-    if (pending && this.audio.playMessage(this.buildContactCall(player, pending))) {
-      this.announced.add(pending.id);
+    if (pending && this.audio.playMessage(this.buildContactCall(player, pending.track, tiered ? pending.tier : null))) {
+      this.announced.set(pending.track.id, pending.tier);
     }
 
     // Forget ids no longer tracked (track ids are never reused) to bound memory.
-    for (const id of this.announced) {
+    for (const id of this.announced.keys()) {
       if (!liveIds.has(id)) this.announced.delete(id);
     }
   }
 
-  private buildContactCall(player: PlayerShip, track: Track): string[] {
+  private buildContactCall(player: PlayerShip, track: Track, tier: Tier | null): string[] {
     const pos = player.getPosition();
 
     // Bearing relative to the player's nose, so a contact dead ahead reads 0.
@@ -67,7 +85,7 @@ export class RadarVoice {
     );
 
     return [
-      'new-radar-contact',
+      tier === 'unconfirmed' ? 'plr-radar-contact' : tier === 'confirmed' ? 'plr-track-confirmed' : 'new-radar-contact',
       'bra',
       ...this.spokenDigits(bearing, 3),
       'for',

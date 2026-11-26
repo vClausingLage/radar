@@ -1,15 +1,19 @@
 import Phaser from 'phaser';
 import { PlayerShip, Side, Target } from './ship';
+import type { HullType } from './ship';
+import { PhasedArrayAntenna } from '../radar/systems/modules/antenna';
+import { interceptorSettings } from './entitySettings';
 import { Vector2 } from '../types';
 import { Radar } from '../radar/systems/radar';
 import { InterfaceRenderer } from '../radar/renderer/interfaceRenderer';
 import { RadarRenderer } from '../radar/renderer/radarRenderer';
 import { TerrainRenderer } from '../radar/renderer/terrainRenderer';
 import { ReceiverVideoRenderer } from '../radar/renderer/receiverVideoRenderer';
+import { EngineeringConsole } from '../radar/renderer/engineeringConsole';
 import { Irst } from '../radar/systems/modules/irst';
 import { AiUnitController, UnitActivity } from '../controller/aiUnitController';
-import { JevTactician } from '../controller/jevTactician';
 import { PlayerController } from '../controller/playerController';
+import type { Archetype, Difficulty } from '../controller/pilot';
 import { targetShipSettings } from '../settings';
 
 /* eslint-disable @typescript-eslint/no-namespace */
@@ -18,12 +22,7 @@ import { targetShipSettings } from '../settings';
 // stationary emplacement ('inactive') that holds position and heading while its
 // radar, jammer and weapons keep working. `side` defaults to hostile. `route`
 // hands a cargo ship a fixed itinerary — a flight from A to B with a
-// destination — instead of the endless loop it otherwise flies. `brain` picks
-// who makes the tactical calls: the scripted doctrine or Jev, the decision
-// model behind the dev server's /api/jev proxy; unset, it is
-// targetShipSettings.CRUISER_BRAIN. Jev is DEV-only — a production build has
-// no proxy to hold the key — and cruiser-only: cargo never fights, so it has
-// nothing to decide.
+// destination — instead of the endless loop it otherwise flies.
 export type TargetParams = {
   x: number;
   y: number;
@@ -33,8 +32,16 @@ export type TargetParams = {
   activity?: UnitActivity;
   side?: Side;
   route?: Vector2[];
-  brain?: 'scripted' | 'jev';
+  // Doctrine of the pilot (controller/pilot.ts); unset, the controller draws one.
+  archetype?: Archetype;
+  // The airframe. 'cruiser' and 'cargo' follow `type`; 'interceptor' is a
+  // fighter that behaves as a cruiser with its own outline, array and heat head.
+  // A 'cruiser' with a 'cargo' hull is an armed hauler: warship doctrine and
+  // weapons in a big body that turns like the freighter it is.
+  hull?: HullType;
 };
+
+export type { HullType };
 
 declare global {
   namespace Phaser.GameObjects {
@@ -81,6 +88,8 @@ export const createPlayerShipFactory = () => {
     // Receiver video ring: the raw echo and jamming power around the ship,
     // before the detector has judged it (player-only, like above).
     ship.radar.setReceiverVideoRenderer(new ReceiverVideoRenderer(this.scene));
+    // Engineering console (G, off by default): the budgets behind the picture.
+    new EngineeringConsole(this.scene, ship.radar);
 
     const interfaceRenderer = new InterfaceRenderer(this.scene, ship);
     interfaceRenderer.createInterface(ship);
@@ -95,13 +104,18 @@ export const createPlayerShipFactory = () => {
     this: Phaser.GameObjects.GameObjectFactory,
     params: TargetParams
   ) {
+    const interceptor = params.hull === 'interceptor';
     const target = new Target({
       scene: this.scene,
       ...params,
       radar: new Radar({
         scene: this.scene,
+        // A fixed electronically scanned array: no servo for the player to
+        // out-turn, at the price of scan loss at the edge of its gimbal.
+        antenna: interceptor ? new PhasedArrayAntenna() : undefined,
       }),
       shipType: params.type,
+      hull: params.hull,
       side: params.side,
     });
     // Display scale is wiring (see the player factory above).
@@ -111,21 +125,28 @@ export const createPlayerShipFactory = () => {
     target.setMissileNoCollideGroup(targetMissileNoCollideGroup);
     target.addToDisplayList();
     target.addToUpdateList();
-    const brain = params.brain ?? targetShipSettings.CRUISER_BRAIN;
-    const useJev = brain === 'jev' && params.type === 'cruiser' && import.meta.env.DEV;
+    // A hauler flies a navigation set, and an RWR can tell. An armed hauler
+    // (type 'cruiser' on a cargo hull) carries a fighter's and sounds like one.
+    if (params.type === 'cargo') target.radar.setEmitterSignature('transport-radar');
     const controller = new AiUnitController({
       scene: this.scene,
       ship: target,
-      turnRate: params.type === 'cargo' ? targetShipSettings.TURN_RATE_CARGO : targetShipSettings.TURN_RATE_CRUISER,
+      turnRate: target.hull === 'cargo' ? targetShipSettings.TURN_RATE_CARGO : targetShipSettings.TURN_RATE_CRUISER,
       radar: target.radar,
       activity: params.activity ?? 'active',
-      tactician: useJev ? new JevTactician() : null,
+      archetype: params.archetype,
+      // Read structurally, as worldSize() is: the factory knows no scene class.
+      difficulty: (this.scene as Phaser.Scene & { difficulty?: Difficulty }).difficulty,
     });
+    controller.setReactionBias((this.scene as Phaser.Scene & { reactionBias?: () => number }).reactionBias?.() ?? 1);
     if (params.route) {
       controller.setRoute(params.route);
     }
     target.controller = controller;
-    target.radar.setLoadout(targetShipSettings.LOADOUT);
+    target.radar.setLoadout(interceptor ? interceptorSettings.LOADOUT : targetShipSettings.LOADOUT);
+    // The heat head that arms the VIM-90's silent shot. Passive, and idle
+    // unless the radar is put in IRST mode, so it costs the others nothing.
+    if (interceptor) target.radar.fitIrst(new Irst());
     target.radar.attachTo(target);
     target.radar.start();
     // An AI set runs its IFF by itself: it asks on a cadence and will not

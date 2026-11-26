@@ -41,3 +41,22 @@ export type RadarReturn = {
   // Signal ratio the detection was made on (>= RADAR_PFA by construction).
   signal: number;
 }
+
+// The receiver's verdict on one integration group, with the factors it was
+// made of, handed to a reporter only when somebody is listening (see
+// Receiver.processHits). `echo` is the integrated signal before the Doppler
+// notch; the notch, scintillation and CFAR floor are the three multipliers
+// the judged figure then went through. Nothing here is recomputed: these are
+// the numbers the detection roll used.
+export type HitDecision = {
+  rangePx: number;
+  bearingDeg: number;
+  hits: number;          // looks integrated into this decision
+  echo: number;          // integrated signal, ratio to the noise floor, before the notch
+  notch: number;         // fraction the Doppler clutter filter passed (1 = untouched)
+  scintillation: number; // this dwell's RCS fluctuation draw
+  floor: number;         // CFAR floor multiplier at the group (1 = clear)
+  judged: number;        // echo x notch x scintillation / floor: what Pd was read at
+  pd: number;            // detection probability at `judged`
+  detected: boolean;     // the roll's outcome
+}

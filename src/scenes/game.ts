@@ -11,7 +11,7 @@ import { profiler } from "../performance/profiler";
 import { GasCloud } from "../entities/gasCloud";
 import { Starfield } from "../entities/starfield";
 import { PlayerShip, Target } from "../entities/ship";
-import { playerShipSettings, VISIBILITY_FADE_BAND_PX, VISIBILITY_RANGE_PX, world } from "../settings";
+import { archetypeForRoll, playerShipSettings, rubberBandSettings, VISIBILITY_FADE_BAND_PX, VISIBILITY_RANGE_PX, world } from "../settings";
 import { createMissileFactory, MISSILE_SPAWNED_EVENT } from "../entities/missileFactory";
 import type { Missile } from "../entities/missiles";
 import { CollisionRegistrar } from "../physics/collisionRegistrar";
@@ -21,14 +21,32 @@ import { RadarVoice } from "../audio/radarVoice";
 import { ShipStartup } from "../audio/startup";
 import { MissileCallout } from "../audio/missileCallout";
 import { CameraRig } from "./cameraRig";
+import type { Archetype, Difficulty } from "../controller/pilot";
+import type { HullType } from "../entities/shipFactory";
+import type { EngineeringLog } from "../radar/data/engineeringLog";
+import { FlightRecorder } from "./flightRecorder";
+import { buildReport, campaignFlown, CAMPAIGN_FINAL_SCENE, markCampaignFlown, VERDICT_WON_COLOR } from "./flightReport";
+import type { GasVolume } from "../radar/data/types";
 import { SIM_MAX_TICKS_PER_FRAME, SIM_STEP_MS, SIM_TICK_TOLERANCE_MS } from "../radar/data/radarGameSettings";
 
+// Registry key of this session's wins minus losses (the rubber band).
+const SESSION_STREAK_KEY = 'sessionStreak';
 // The briefing column: where it sits on screen, how wide, how long it stays.
 const BRIEFING_LEFT_PX = 16;
 const BRIEFING_TOP_PX = 84;
 const BRIEFING_WIDTH_PX = 380;
 const BRIEFING_SHOW_MS = 25000;
 const EDGE_WARNING_TOP_PX = 200;
+// The one-line notice for a missile's fate (burnout, ballistic): below the
+// edge warning, shown this long.
+const MISSILE_NOTICE_TOP_PX = 250;
+const MISSILE_NOTICE_SHOW_MS = 3500;
+// The post-flight report sits under the verdict and its key hint.
+const REPORT_OFFSET_PX = 110;
+// The post-mortem under it: how far back, and how many lines fit a laptop screen.
+const POST_MORTEM_WINDOW_MS = 60000;
+const POST_MORTEM_LINES = 6;
+const POST_MORTEM_WIDTH_PX = 560;
 
 // Anything in the world whose visibility fades with distance from the player:
 // ships and terrain (tracked below) plus the groups a level registers via
@@ -81,7 +99,10 @@ export default class Game extends Phaser.Scene
   protected gasClouds: GasCloud[] = [];
   // Matter physics uses collision categories instead of groups
   protected physicsRenderer!: PhysicsRenderer;
+  private collisionRegistrar?: CollisionRegistrar;
   protected scenario: ScenarioKey = 'skirmish';
+  // How hard the opposition's pilots are. Public: the ship factory reads it.
+  difficulty: Difficulty = 'regular';
   // Player-only radio callouts (new-contact BRA calls). Created in create().
   protected radarVoice?: RadarVoice;
   // Player's "Fox" call on missile launch. Created in create().
@@ -105,6 +126,15 @@ export default class Game extends Phaser.Scene
   private briefing?: Phaser.GameObjects.Text;
   // The free-play verdict has been given (see hasObjective()).
   private objectiveMet = false;
+  // Any verdict has been shown (ship lost, objective met, a campaign's own):
+  // from here ENTER means rematch, in the scenes that do not answer it themselves.
+  private verdictShown = false;
+  // What the sortie did, counted off the modules that did it (flightRecorder.ts).
+  private recorder?: FlightRecorder;
+  // The player's radar log, held here because a lost ship takes its radar along.
+  private verdictLog?: EngineeringLog;
+  // The one-line missile notice, made on first use.
+  private missileNotice?: Phaser.GameObjects.Text;
   // "World edge" warning, shown while the ship presses against the boundary.
   private edgeWarning?: Phaser.GameObjects.Text;
   protected simTicks = 0;
@@ -118,9 +148,12 @@ export default class Game extends Phaser.Scene
     super(key);
   }
 
-  init(data: { scenario?: ScenarioKey })
+  init(data: { scenario?: ScenarioKey; difficulty?: Difficulty })
   {
     this.scenario = data?.scenario ?? 'skirmish';
+    // A restart arrives with no data: keep what this instance was last given
+    // (Phaser reuses it) rather than falling back to 'regular' mid-session.
+    this.difficulty = data?.difficulty ?? this.difficulty;
   }
 
   preload()
@@ -135,6 +168,9 @@ export default class Game extends Phaser.Scene
     this.load.image('cargo', 'cargo.png');
     this.load.image('dish_radar', 'dish_radar.png');
     this.load.image('asteroid_2', 'asteroid_2.png');
+    // The Compact's interceptor hull: loaded everywhere, since free play brings
+    // it out once the campaign has been flown (escalate()).
+    this.load.image('interceptor', 'interceptor.png');
 
     // Voice-callout clips (stitched into radio calls by RadarVoice).
     const audioClips = [
@@ -148,7 +184,12 @@ export default class Game extends Phaser.Scene
     // Player's "Fox" call on missile launch. Loaded globally (not just in the
     // campaign) since any scene lets the player fire; the callsign clip is
     // shared with Level 1's GCI comms.
-    const missileCalloutClips = ['plr-flatspin', 'plr-fox'];
+    // Also the missile-fate calls, and RadarVoice's two confidence tiers.
+    const missileCalloutClips = [
+      'plr-flatspin', 'plr-fox',
+      'plr-missile-burnout', 'plr-lock-lost', 'plr-ballistic',
+      'plr-radar-contact', 'plr-track-confirmed',
+    ];
     missileCalloutClips.forEach(key => this.load.audio(key, `audio/${key}.mp3`));
 
     if (this.requiresColdStart()) {
@@ -203,13 +244,18 @@ export default class Game extends Phaser.Scene
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => this.events.off(MISSILE_SPAWNED_EVENT, onMissileSpawned));
     this.briefing = undefined;
     this.objectiveMet = false;
+    this.verdictShown = false;
+    this.recorder = undefined;
+    this.missileNotice = undefined;
     this.edgeWarning = undefined;
     this.input.keyboard?.on('keydown-M', this.onMenu);
     this.input.keyboard?.on('keydown-B', this.revealBriefing);
+    this.input.keyboard?.on('keydown-ENTER', this.onRematchKey);
     this.input.gamepad?.on('down', this.onPadButtonDown);
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.input.keyboard?.off('keydown-B', this.revealBriefing);
       this.input.keyboard?.off('keydown-M', this.onMenu);
+      this.input.keyboard?.off('keydown-ENTER', this.onRematchKey);
       this.input.gamepad?.off('down', this.onPadButtonDown);
     });
 
@@ -251,20 +297,44 @@ export default class Game extends Phaser.Scene
     this.player.radar.eventEmitter.on('missile-fired', (weaponType) => {
       this.missileCallout?.announceFired(weaponType as string);
     });
+    // What became of a round: it burned out short of anything, or the lock
+    // that fed a semi-active round broke and left it flying blind. Both are
+    // news to the shooter only, so only the player's radar is listened to.
+    const emitter = this.player.radar.eventEmitter;
+    const onLost = (weaponType: unknown) => {
+      this.missileCallout?.announceLost();
+      this.showMissileNotice(`${weaponType} LOST - BURNOUT`);
+    };
+    const onBallistic = (weaponType: unknown) => {
+      this.missileCallout?.announceBallistic();
+      this.showMissileNotice(`LOCK LOST - ${weaponType} BALLISTIC`);
+    };
+    emitter.on('missile-lost', onLost);
+    emitter.on('sarh-ballistic', onBallistic);
+    this.recorder = new FlightRecorder(this, this.player);
+    this.verdictLog = this.player.radar.getEngineeringLog();
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      emitter.off('missile-lost', onLost);
+      emitter.off('sarh-ballistic', onBallistic);
+      this.recorder?.destroy();
+    });
 
     // CAMERA
     this.cameraRig = new CameraRig({ scene: this, ship: this.player, bounds: this.world });
 
     // Colliders
     if (this.player) {
-      const collisionRegistrar = new CollisionRegistrar({
+      this.collisionRegistrar = new CollisionRegistrar({
         scene: this,
         player: this.player,
         physicsRenderer: this.physicsRenderer,
         destroyPlayer: () => this.destroyPlayer(),
         onPlayerLanded: () => this.onPlayerLanded(),
+        fragDamage: this.fragDamage(),
+        ships: () => this.player ? [this.player, ...this.targets] : this.targets,
+        onPlayerDamaged: () => this.showMissileNotice(`HULL ${Math.round((this.player?.getIntegrity() ?? 0) * 100)}%`),
       });
-      collisionRegistrar.register();
+      this.collisionRegistrar.register();
     }
 
     this.buildScenario();
@@ -288,8 +358,64 @@ export default class Game extends Phaser.Scene
   private onPadButtonDown = (_pad: Phaser.Input.Gamepad.Gamepad, button: Phaser.Input.Gamepad.Button) => {
     const pad = Phaser.Input.Gamepad.Configs.XBOX_360;
     if (button.index === pad.BACK) this.onMenu();
-    else if (button.index === pad.START && this.player) this.startup?.pressNext();
+    else if (button.index === pad.START) {
+      if (this.verdictShown && !this.answersEnterItself()) this.rematch();
+      else if (this.player) this.startup?.pressNext();
+    }
   };
+
+  // ENTER (START on a pad) after a verdict flies the same scenario again.
+  private onRematchKey = () => {
+    if (this.verdictShown && !this.answersEnterItself()) this.rematch();
+  };
+
+  // The campaign levels carry their own ENTER (retry after a loss, next
+  // mission after a win); a scene with a nextLevel() is one of them.
+  protected answersEnterItself(): boolean {
+    return 'nextLevel' in this;
+  }
+
+  // Same scenario, same difficulty, fresh world. A restart carries no data
+  // unless it is handed some.
+  private rematch(): void {
+    this.scene.restart({ scenario: this.scenario, difficulty: this.difficulty });
+  }
+
+  // Whether this scene is a real sortie - one whose result is remembered and
+  // whose opposition grows with the campaign. The test scene measures the
+  // simulation instead: scenery off, and nothing it does may persist.
+  private isRealSortie(): boolean {
+    return this.hasScenery();
+  }
+
+  // The Compact comes through (J.1): once the campaign has been flown, free
+  // play fields what the story introduced - the interceptor hull flown by a
+  // hunter, whose heat head the player's IRST has to find. Hand the result to
+  // a hostile's params; before the campaign is flown it hands back the doctrine
+  // the scene picked, and no new hull.
+  protected escalate(archetype?: Archetype): { archetype?: Archetype; hull?: HullType } {
+    if (this.isRealSortie() && campaignFlown()) return { archetype: 'hunter', hull: 'interceptor' };
+    // No doctrine named: the difficulty's own mix picks one (E.2). The test scene
+    // draws nothing here, so its seeded dice are untouched.
+    if (!archetype && this.isRealSortie()) return { archetype: archetypeForRoll(this.difficulty, Math.random()) };
+    return { archetype };
+  }
+
+  // One line on the HUD for a missile's fate, under the edge warning.
+  private showMissileNotice(text: string): void {
+    if (!this.missileNotice?.active) {
+      this.missileNotice = this.add.text(0, 0, text, {
+        font: '18px Courier',
+        color: '#ffb000',
+        backgroundColor: '#000000aa',
+        padding: { x: 10, y: 4 },
+      }).setOrigin(0.5, 0).setScrollFactor(0).setDepth(1000);
+    }
+    this.missileNotice.setText(text).setVisible(true);
+    this.time.delayedCall(MISSILE_NOTICE_SHOW_MS, () => {
+      if (this.missileNotice?.text === text) this.missileNotice.setVisible(false);
+    });
+  }
 
   // Where the player's ship enters the world and which way it points.
   // Free play and the campaign start on the pad's spot, nose north.
@@ -310,8 +436,42 @@ export default class Game extends Phaser.Scene
     return true;
   }
 
+  // Whether fragmentation warheads chip hulls in this scenario instead of
+  // killing on contact (physics/blast.ts). Off: one hit is one kill, the
+  // simulation's honest default. A scenario opts in.
+  protected fragDamage(): boolean {
+    return false;
+  }
+
+  // The rubber band (E.2): how far the pilots' reaction and commit delays are
+  // nudged by how this session has gone. Wins shorten them, losses lengthen
+  // them, a little; nothing else about a pilot moves. Public: the ship factory
+  // reads it, as it does the difficulty.
+  reactionBias(): number {
+    if (!this.isRealSortie()) return 1;
+    return 1 - rubberBandSettings.STEP * (this.registry.get(SESSION_STREAK_KEY) ?? 0);
+  }
+
+  // Wins minus losses this session, kept within the band. In the game's registry:
+  // it outlives a scene and ends with the session.
+  private recordSessionResult(won: boolean): void {
+    if (!this.isRealSortie()) return;
+    const streak = (this.registry.get(SESSION_STREAK_KEY) ?? 0) + (won ? 1 : -1);
+    this.registry.set(SESSION_STREAK_KEY, Phaser.Math.Clamp(streak, -rubberBandSettings.MAX_STREAK, rubberBandSettings.MAX_STREAK));
+  }
+
   // Static scenery under the ships. Free play is set in open space.
   protected buildTerrain(): void {}
+
+  // The charted environment, for pilots who use it as cover. Scenery is on
+  // everyone's chart; ships and chaff are not part of it.
+  terrainBodies(): readonly Terrain[] {
+    return this.terrain;
+  }
+
+  gasVolumes(): GasVolume[] {
+    return this.gasClouds.map(cloud => cloud.getVolume());
+  }
 
   // Put a solid body into the world. From here on it blocks and shadows
   // every radar's beam, paints on the ground map, and fades with distance
@@ -419,6 +579,10 @@ export default class Game extends Phaser.Scene
     // a transmitter that radiated before the battery was on would warn every
     // listener of a ship that is supposed to be a cold hull on the pad.
     player.controller?.setSystemsLocked(true);
+    // Space / A throw the next switch while the ship is cold (the pad's START
+    // does too). pressNext() ignores a press while a step is in flight, so one
+    // press never throws two.
+    player.controller?.setColdStartAction(() => this.startup?.pressNext());
     player.radar.enterEmcon();
 
     const ui = player.radar.getInterfaceRenderer();
@@ -434,6 +598,9 @@ export default class Game extends Phaser.Scene
         ui?.destroyStartupPanel();
         ui?.setFlightControlsVisible(true);
         player.controller?.setThrottleLocked(false);
+        // Action off before the systems unlock: the press that threw the last
+        // switch is long over (the step ends on a timer), and a later Space is a shot.
+        player.controller?.setColdStartAction(null);
         player.controller?.setSystemsLocked(false);
         player.radar.enterRws();
       },
@@ -501,6 +668,7 @@ export default class Game extends Phaser.Scene
       direction: 180,
       speed: .1,
       type: 'cruiser',
+      ...this.escalate(),
     });
     const target3 = this.add.target({
       x: 800,
@@ -508,6 +676,7 @@ export default class Game extends Phaser.Scene
       direction: 90,
       speed: .1,
       type: 'cruiser',
+      archetype: archetypeForRoll(this.difficulty, Math.random()),
     });
     const target4 = this.add.target({
       x: 2300,
@@ -606,6 +775,10 @@ export default class Game extends Phaser.Scene
         ship.radar.update(this.simStepMs, ship.getDirection(), allShips, this.graphics!, decoyCircles, this.terrain, gasVolumes);
       });
 
+      this.collisionRegistrar?.updateFuzes(this.missiles);
+      // A blast may just have taken the player: the scene ends here.
+      if (!player.active) return;
+
       // Update AI continuous (every tick)
       this.targets.forEach(t => {
         if (t.active && t.body) t.controller?.updateContinuous();
@@ -614,11 +787,15 @@ export default class Game extends Phaser.Scene
 
     // Player radio callouts (announces newly-formed radar tracks).
     this.radarVoice?.update(player);
+    this.recorder?.update(this.targets);
 
     if (this.briefing?.visible) this.pinToScreen(this.briefing, BRIEFING_LEFT_PX, BRIEFING_TOP_PX);
     this.updateEdgeWarning(player);
+    if (this.missileNotice?.visible) this.pinToScreen(this.missileNotice, this.cameras.main.width / 2, MISSILE_NOTICE_TOP_PX);
 
-    if (!this.objectiveMet && this.hasObjective() && this.targets.length === 0) {
+    // Won when nothing hostile is left: a friendly hull in the scene (a
+    // hauler to protect, a ghost's innocent bystander) is not a target.
+    if (!this.objectiveMet && this.hasObjective() && this.targets.every(t => t.side === 'friendly')) {
       this.objectiveMet = true;
       this.showOutcome('ALL TARGETS DESTROYED', '#00ff00');
     }
@@ -738,12 +915,42 @@ export default class Game extends Phaser.Scene
       backgroundColor: '#000000aa',
       padding: { x: 12, y: 6 },
     }).setOrigin(0.5, 0).setScrollFactor(0).setDepth(1000);
+    if (!this.verdictShown) this.recordSessionResult(color === VERDICT_WON_COLOR);
+    this.verdictShown = true;
+    this.showFlightReport(color === VERDICT_WON_COLOR, cam.centerX, cam.centerY + REPORT_OFFSET_PX);
   }
 
-  // The line under the verdict naming the keys out of it. Free play has only
-  // the menu; the campaign adds retry and next.
+  // The post-flight report under every verdict, the campaign's included: the
+  // recorder's counts, graded, with this level's best remembered.
+  private showFlightReport(won: boolean, x: number, y: number): void {
+    if (!this.recorder) return;
+    const real = this.isRealSortie();
+    // The campaign is flown once its last mission is won.
+    if (real && won && this.scene.key === CAMPAIGN_FINAL_SCENE) markCampaignFlown();
+    const levelKey = real ? (this.scene.key === 'Game' ? `Game.${this.scenario}` : this.scene.key) : null;
+    const report = buildReport(this.recorder.stats(), won, levelKey);
+    // The post-mortem: the last minute's shots, lost locks and own bursts off
+    // the radar's own log. The per-echo budgets, and the lines that repeat while
+    // a servo or a contest stays as it is, belong to the console.
+    const events = this.verdictLog?.eventsSince(this.time.now - POST_MORTEM_WINDOW_MS)
+      .filter(e => e.source === 'weapon' || e.text.startsWith('lock break') || e.text.startsWith('own jammer'))
+      .slice(-POST_MORTEM_LINES) ?? [];
+    const postMortem = events.length === 0 ? [] : ['', 'LAST 60 S',
+      ...events.map(e => `-${Math.round((this.time.now - e.at) / 1000)}s  ${e.text}`)];
+    this.add.text(x, y, [...report.lines, ...postMortem].join('\n'), {
+      wordWrap: { width: POST_MORTEM_WIDTH_PX },
+      font: '14px Courier',
+      color: '#cccccc',
+      backgroundColor: '#000000aa',
+      padding: { x: 12, y: 8 },
+      lineSpacing: 2,
+    }).setOrigin(0.5, 0).setScrollFactor(0).setDepth(1000);
+  }
+
+  // The line under the verdict naming the keys out of it. Free play replays
+  // the scenario on ENTER; the campaign overrides this with its retry and next.
   protected outcomeHint(): string {
-    return 'M / SELECT  menu';
+    return 'ENTER / START  rematch      M / SELECT  menu';
   }
 
   // Whether the scenario can be won: free play's practice scenarios end when

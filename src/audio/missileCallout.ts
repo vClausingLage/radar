@@ -19,4 +19,17 @@ export class MissileCallout {
         if (!digit) return;
         this.audio.playMessage(['plr-flatspin', 'one', 'one', 'plr-fox', digit]);
     }
+
+    // The motor died with the round still short of anything: "missile
+    // burnout". A clip that is not recorded is skipped by the AudioPlayer, so
+    // the HUD line is the whole callout until it is.
+    announceLost(): void {
+        this.audio.playMessage(['plr-missile-burnout']);
+    }
+
+    // The STT lock broke with a VIM-177 still flying: it is a bullet now,
+    // holding its last heading with nothing lighting the target.
+    announceBallistic(): void {
+        this.audio.playMessage(['plr-lock-lost', 'plr-ballistic']);
+    }
 }

@@ -85,7 +85,13 @@ export function correlatesWithPpli(pos: Vector2, members: Ppli[], now: number): 
     });
 }
 
+// A participant as an eavesdropper reads it off the net: a claim, not a
+// detection. Nothing says whether a hull is behind it.
+export type NetParticipant = { pos: Vector2 };
+
 export class FlightDatalink {
+    // A false participant report a member is putting on the air (startDeception).
+    private deception: { memberId: number; offset: Vector2; until: number } | null = null;
     private reports = new Map<number, Ppli>();
     private trackReports = new Map<number, LinkTrack[]>();
     private statuses = new Map<number, { status: MemberStatus; timestamp: number }>();
@@ -104,6 +110,27 @@ export class FlightDatalink {
             ? { x: (pos.x - previous.pos.x) / dtSec, y: (pos.y - previous.pos.y) / dtSec }
             : { x: 0, y: 0 };
         this.reports.set(id, { id, pos: { x: pos.x, y: pos.y }, vel, timestamp: now });
+    }
+
+    // Deceptive PPLI: until `until`, member `memberId` also broadcasts a
+    // participant that is not there, `offset` px from itself and moving with it.
+    // It is a lie for whoever is listening in. The members know their own net and
+    // never see it: wingmen(), groups() and the correlation gates read the true
+    // reports only, so it can neither shield a hull nor draw a shot of theirs.
+    startDeception(memberId: number, offset: Vector2, until: number): void {
+        this.deception = { memberId, offset: { ...offset }, until };
+    }
+
+    // What the net says about its participants to an eavesdropper: every fresh
+    // PPLI, plus the false one while a member is broadcasting it. It dies with
+    // its sender, as any report does.
+    onAir(now: number): NetParticipant[] {
+        const fresh = [...this.reports.values()].filter(r => now - r.timestamp <= PPLI_STALE_MS);
+        const out: NetParticipant[] = fresh.map(r => ({ pos: r.pos }));
+        const lie = this.deception;
+        const liar = lie && now < lie.until ? fresh.find(r => r.id === lie.memberId) : undefined;
+        if (lie && liar) out.push({ pos: { x: liar.pos.x + lie.offset.x, y: liar.pos.y + lie.offset.y } });
+        return out;
     }
 
     // A member's status page, refreshed with its PPLI.

@@ -83,10 +83,11 @@ export class ActiveRadarMissile extends Phaser.Physics.Matter.Sprite implements 
     // True when targetId is a track number on the flight datalink (the flight
     // mate's own numbering), not one of the launching radar's tracks.
     targetViaLink = false;
-    // Where the link last put that target: the missile is flown to it if the
-    // track drops off the link, and a track that reappears near it is the same
-    // target under a new number (see MissileGuidance).
-    linkAimPos?: { x: number; y: number };
+    // Where the launching radar (or the link) last put that target, kept by the
+    // missile's own inertial platform: it flies there if the track is lost, and
+    // wakes its seeker on the way. On the link a track that reappears near it is
+    // the same target under a new number (see MissileGuidance).
+    aimPos?: { x: number; y: number };
     // A renumbering is a one-off event (the mate's tracker re-formed); a missile
     // that has already taken a new number does not go on hopping to whatever
     // track is near it.

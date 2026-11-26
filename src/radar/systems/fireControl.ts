@@ -12,6 +12,7 @@ import { RadarRenderer } from "../renderer/radarRenderer";
 import { Vector2 } from "../../types";
 import { Missile, ActiveRadarMissile, SARHMissile, MISSILE_FLIGHT } from "../../entities/missiles";
 import { IrSeeker } from "./modules/irSeeker";
+import type { RadarEventEmitter } from "./game/radarEventEmitter";
 import type { IrSource } from "../data/infraredPath";
 import type { GasVolume, Terrain } from "../data/types";
 import {
@@ -19,6 +20,17 @@ import {
     PHYSICS_FPS,
     VIM220_WAYPOINT_FADE_MS,
 } from "../data/radarGameSettings";
+
+// A burnout marker (FireControl.spawnBurnoutBurst): a faint ring, a fraction
+// of a hull breaking up (explosionSettings), so it reads as "the motor died
+// here" and not as a kill.
+const BURNOUT_BURST_RADIUS_PX = 26;
+const BURNOUT_BURST_MS = 450;
+const BURNOUT_BURST_DEPTH = 1000;
+const BURNOUT_BURST_COLOR = 0xffd9a0;
+// A track's last position lags the hull by up to a scan; a ship farther than
+// this from it is not the target the lock was on (it has been destroyed).
+const SARH_TARGET_GONE_PX = 120;
 
 // Context the radar (sensor) hands the fire-control system each time the player
 // pulls the trigger: the owning ship plus the current track picture. STT lock →
@@ -65,8 +77,25 @@ export class FireControl {
 
     private scene: Phaser.Scene;
 
-    constructor(scene: Phaser.Scene) {
+    // The owning radar's event seam: where a shot's lifecycle is announced.
+    private readonly events: RadarEventEmitter;
+
+    // Whether the last frame had a live VIM-177 riding a displayed STT lock,
+    // and where that lock last put the target. A SARH round has no seeker of
+    // its own: the moment the lock is gone nothing lights the target and it
+    // holds its last heading. The edge (riding -> not riding) is the callout.
+    private sarhRiding = false;
+    private lastSttPos: { x: number; y: number } | null = null;
+
+    // Where the track the last round was launched on put its target.
+    private lastAim: { x: number; y: number } | null = null;
+
+    // Burnout bursts still fading, so none outlives the scene's use of it.
+    private readonly bursts = new Set<Phaser.GameObjects.GameObject>();
+
+    constructor(scene: Phaser.Scene, events: RadarEventEmitter) {
         this.scene = scene;
+        this.events = events;
     }
 
     setRadarRenderer(renderer: RadarRenderer): void {
@@ -261,8 +290,10 @@ export class FireControl {
             y: ownerPos.y,
             dirX: Math.cos(rad),
             dirY: Math.sin(rad),
+            owner: ship,
         });
         this.armMissile(missile, ship);
+        this.lastAim = { x: sttTrack.pos.x, y: sttTrack.pos.y };
 
         this.activeMissiles.push(missile);
         this.loadoutManager.decrementLoad('VIM-177');
@@ -282,6 +313,7 @@ export class FireControl {
         if (cue === null || !this.withinSeekerGimbal(ctx, cue)) return false;
 
         const ownerPos = ship.getPosition();
+        this.lastAim = null;
         const seeker = new IrSeeker();
         const { sources, gasVolumes, terrain } = ctx.irWorld;
         if (!seeker.acquire(ownerPos, cue, sources, gasVolumes, terrain)) return false;
@@ -292,6 +324,7 @@ export class FireControl {
             y: ownerPos.y,
             dirX: Math.cos(rad),
             dirY: Math.sin(rad),
+            owner: ship,
         });
         missile.seeker = seeker;
         missile.lastLosDeg = seeker.getLookDeg();
@@ -357,7 +390,8 @@ export class FireControl {
         // and searches along the WP1→WP2 direction (maddog on the datalink).
         if (!target && !this.hasFullVim220Route()) return false;
 
-        this.launchVim220(ship, target?.id ?? null, false);
+        this.launchVim220(ship, target ?? null, false);
+        this.lastAim = target ? { x: target.pos.x, y: target.pos.y } : null;
         return true;
     }
 
@@ -376,9 +410,13 @@ export class FireControl {
             m instanceof ActiveRadarMissile && m.targetViaLink && m.targetId === track.id);
         if (engaged) return null;
 
-        this.launchVim220(ship, track.id, true);
-        if (this.lastVim220) this.lastVim220.linkAimPos = { x: track.pos.x, y: track.pos.y };
+        this.launchVim220(ship, track, true);
+        this.lastAim = { x: track.pos.x, y: track.pos.y };
         return 'VIM-220';
+    }
+
+    getLastAim(): { x: number; y: number } | null {
+        return this.lastAim;
     }
 
     // A VIM-220 is selected and on the rail.
@@ -388,7 +426,7 @@ export class FireControl {
         return Boolean(loadout['VIM-220']) && loadout['VIM-220'].load > 0;
     }
 
-    private launchVim220(ship: PlayerShip | Target, targetId: number | null, viaLink: boolean): void {
+    private launchVim220(ship: PlayerShip | Target, track: Track | null, viaLink: boolean): void {
         const ownerPos = ship.getPosition();
         const rad = Phaser.Math.DegToRad(ship.getDirection());
 
@@ -399,8 +437,14 @@ export class FireControl {
             y: ownerPos.y,
             dirX: Math.cos(rad),
             dirY: Math.sin(rad),
+            owner: ship,
         });
-        if (targetId !== null) missile.targetId = targetId;
+        // The last thing the launcher tells the round on the rail is where its
+        // target is: enough to fly to and search, if it never hears another word.
+        if (track) {
+            missile.targetId = track.id;
+            missile.aimPos = { x: track.pos.x, y: track.pos.y };
+        }
         missile.targetViaLink = viaLink;
         missile.waypointRoute = this.buildVim220Route();
         this.armMissile(missile, ship);
@@ -419,7 +463,7 @@ export class FireControl {
     // Tag a freshly-spawned missile with its owner and the owner's no-collide
     // group so it cannot detonate against the launching ship.
     private armMissile(missile: Missile, ship: PlayerShip | Target): void {
-        missile.owner = ship;
+        this.narrate(this.scene.time.now, () => `${missile.missileType} away`);
         const noCollideGroup = ship.getMissileNoCollideGroup();
         if (noCollideGroup !== undefined) missile.setCollisionGroup(noCollideGroup);
     }
@@ -460,9 +504,82 @@ export class FireControl {
     // the waypoint fade, and draws each live seeker cone. The radar builds the
     // GuidanceContext from its track picture and live entities.
     update(delta: number, ctx: GuidanceContext, graphics: Phaser.GameObjects.Graphics): void {
-        this.activeMissiles = this.missileGuidance.update(this.activeMissiles, delta, ctx);
+        this.narrateImpacts(ctx);
+        this.activeMissiles = this.missileGuidance.update(
+            this.activeMissiles, delta, ctx, m => this.onBurnout(m),
+        );
+        this.watchSarhLock(ctx);
         this.updateVim220WaypointFade();
         this.renderMissileSeekerCones(graphics);
+    }
+
+    // A round that went between two updates ended on something solid: a hull or
+    // a rock (one that runs out of motor is destroyed by the guidance itself).
+    private narrateImpacts(ctx: GuidanceContext): void {
+        for (const missile of this.activeMissiles) {
+            if (!missile.active) this.narrate(ctx.now, () => `${missile.missileType} impact after ${missile.missileAge} s`);
+        }
+    }
+
+    // A weapon line for the engineering log, built only if someone listens.
+    private narrate(at: number, text: () => string): void {
+        if (this.events.hasListener('engineering')) this.events.emitEngineering({ at, source: 'weapon', text: text() });
+    }
+
+    // A round that ran out of motor: it is gone from the sky and nobody saw
+    // where. Announce it (the event carries the world point, so the voice and
+    // the HUD can say where it died) and, for the player's own shot, mark the
+    // spot. Called by the guidance just before the round is destroyed; it
+    // changes neither when the round dies nor how it flew.
+    private onBurnout(missile: Missile): void {
+        const pos = { x: missile.x, y: missile.y };
+        this.narrate(this.scene.time.now, () => `${missile.missileType} burned out after ${missile.missileBurnTime} s, nothing in reach`);
+        this.events.emitMissileLost(missile.missileType, 'burnout', pos);
+        if (this.radarRenderer) this.spawnBurnoutBurst(pos);
+    }
+
+    // The STT lock a VIM-177 rides is lost: announce it once. Not announced
+    // when the target itself has gone (a kill, by this round or another):
+    // the track ending because there is nothing left to track is not a lost
+    // lock, and no ship near where the track last sat means exactly that.
+    private watchSarhLock(ctx: GuidanceContext): void {
+        const sarhLive = this.activeMissiles.some(m => m instanceof SARHMissile && m.active);
+        const lockHeld = ctx.sttTrack !== null;
+        if (this.sarhRiding && !lockHeld && sarhLive && this.lastSttPos) {
+            const last = this.lastSttPos;
+            const targetStillThere = ctx.targets.some(t =>
+                Phaser.Math.Distance.Squared(t.x, t.y, last.x, last.y) <= SARH_TARGET_GONE_PX * SARH_TARGET_GONE_PX);
+            if (targetStillThere) {
+                this.events.emitSarhBallistic('VIM-177');
+                this.narrate(ctx.now, () => 'lock lost with a VIM-177 in flight: no illumination, ballistic');
+            }
+        }
+        this.sarhRiding = lockHeld && sarhLive;
+        if (ctx.sttTrack) this.lastSttPos = { x: ctx.sttTrack.pos.x, y: ctx.sttTrack.pos.y };
+    }
+
+    // A small flash and expanding ring where the motor died. Pure looks, no
+    // damage and nothing a sensor sees: it is only drawn for the player's own
+    // shots, so a hundred AI rounds cost the scene nothing.
+    private spawnBurnoutBurst(pos: { x: number; y: number }): void {
+        if (!this.scene.textures.exists('flares')) return;
+        const flash = this.scene.add.image(pos.x, pos.y, 'flares')
+            .setDepth(BURNOUT_BURST_DEPTH)
+            .setBlendMode(Phaser.BlendModes.ADD);
+        const ring = this.scene.add.circle(pos.x, pos.y, BURNOUT_BURST_RADIUS_PX)
+            .setStrokeStyle(1, BURNOUT_BURST_COLOR)
+            .setDepth(BURNOUT_BURST_DEPTH);
+        for (const [obj, from, to] of [[flash, 0.15, 0.7], [ring, 0.2, 1]] as const) {
+            this.bursts.add(obj);
+            this.scene.tweens.add({
+                targets: obj,
+                scale: { from, to },
+                alpha: { from: 0.9, to: 0 },
+                duration: BURNOUT_BURST_MS,
+                ease: 'Quad.easeOut',
+                onComplete: () => { this.bursts.delete(obj); obj.destroy(); },
+            });
+        }
     }
 
     // Draw the seeker cone for every in-flight VIM-220 whose onboard radar has

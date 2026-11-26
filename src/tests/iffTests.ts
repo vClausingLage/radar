@@ -3,8 +3,6 @@ import { GameTest, TestContext } from './testHarness';
 import { Target } from '../entities/ship';
 import { ActiveRadarMissile, SARHMissile } from '../entities/missiles';
 import { Track, iffStateOf } from '../radar/data/track';
-import { AiUnitController, TacticalPicture, TacticalStateName, Tactician } from '../controller/aiUnitController';
-import { FlightTactic } from '../controller/flight';
 import { RADAR_DEFAULT_RANGE_PX, IFF_STATE_VALID_MS } from '../radar/data/radarGameSettings';
 import Level1 from '../scenes/level1';
 import Level2 from '../scenes/level2';
@@ -350,40 +348,6 @@ const enemiesEngageWithoutIff: GameTest = {
     },
 };
 
-// A tactician that only listens: it records every picture it is shown.
-class PictureRecorder implements Tactician {
-    readonly pictures: TacticalPicture[] = [];
-    advise(picture: TacticalPicture, _legal: TacticalStateName[], _tactics: FlightTactic[] = []): TacticalStateName | null {
-        this.pictures.push(picture);
-        return null;
-    }
-    getDebugLabel(): string { return 'RECORDER'; }
-    destroy(): void {}
-}
-
-// (i) Jev's picture gains an IFF word for the contact it holds.
-const pictureCarriesIffWords: GameTest = {
-    name: 'IFF: the tactical picture carries the contact\'s IFF in words',
-    description: 'An enemy-coded AI drone tracks the player (code 0): after its automatic interrogation gets '
-        + 'nothing back, its picture says "no IFF reply" for the contact, and never "friendly IFF reply".',
-    async run(ctx) {
-        const boresight = ctx.player.getDirection();
-        const drone = ctx.scene.spawnDrone({
-            bearingDeg: boresight, rangePx: 300, facingDeg: boresight + 180, emitting: true, side: 'hostile',
-        });
-        const recorder = new PictureRecorder();
-        drone.controller?.destroy();
-        // An emplacement: it holds still while its radar, IFF and decisions all run.
-        drone.controller = new AiUnitController({ scene: ctx.scene, ship: drone, radar: drone.radar, activity: 'inactive', tactician: recorder });
-        ctx.player.radar.enterEmcon();
-
-        await ctx.frames(FRAMES_PER_SWEEP * 6);
-        const words = [...new Set(recorder.pictures.map(p => p.contactIff))];
-        ctx.check('the picture says no IFF reply for an unanswered contact', words.includes('no IFF reply'), words.join(', '));
-        ctx.check('and never calls an enemy-coded question answered', !words.includes('friendly IFF reply'));
-    },
-};
-
 // (j) The campaign is unchanged: its levels have no IFF, and a scene without
 // IFF has neither button nor answers.
 const campaignHasNoIff: GameTest = {
@@ -421,6 +385,5 @@ export const iffTests: GameTest[] = [
     aiNeverFiresOnFriendlyReply,
     enemiesDoNotEngageEachOther,
     enemiesEngageWithoutIff,
-    pictureCarriesIffWords,
     campaignHasNoIff,
 ];

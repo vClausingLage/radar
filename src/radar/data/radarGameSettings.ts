@@ -469,6 +469,12 @@ export const IR_PN_NAVIGATION_CONSTANT = 4;
 // How long (ms) to keep a contact alive without a refresh signal.
 export const RWR_CONTACT_TTL_MS = 2500;
 
+// Revisit interval (ms between main-beam paints) at or below which the RWR reads
+// an emitter as tracking us while it scans. A TWS leg is 45 frames (750 ms) and
+// an RWS leg 60 (1000 ms); the line is drawn between them. A listener at the
+// edge of the sector hears one paint per two legs and is read as searched.
+export const RWR_TWS_REVISIT_MS = 870;
+
 // How closely an RWR can say which way an emitter lies (deg). The simulated
 // receiver reports an exact bearing; a real direction-finding array is good to
 // a few degrees. Used only to decide whether a warning could be a flight
@@ -626,14 +632,14 @@ export const JAMMER_ANGLE_ERROR_MAX_DEG = 25;
 export const JAMMER_DISTANCE_ERROR_MIN_PX = 60;
 export const JAMMER_DISTANCE_ERROR_MAX_PX = 180;
 
-// STT concentrates far more energy than the jammer can overcome, so it is not
-// spoofed. Instead each jammed frame may have its return swallowed, feeding
-// the existing missed-frame lock-break counter (STT_LOCK_BREAK_FRAMES) — and
-// *may* is the operative word: this is the ceiling, reached only when the
-// jammer actually out-powers the lock's echo (J ≥ S, see the contest in
-// radar.ts). A close or large target's concentrated echo burns through and
-// the chance scales toward zero with the J/S ratio.
-export const JAMMER_STT_DEGRADE_PROB = 0.5;
+// How much of the noise floor one unit of jamming is worth to a *lock*, which
+// is not spoofed but drowned (jammedDetectionProbability in data/signalPath.ts).
+// Above 1 because a tracker needs more than to see its echo: range and angle are
+// read off its shape, so it must stand clear of the burst by a margin. This is
+// the knob for where a lock burns through: raise it and the burst breaks locks
+// closer in. At 3 a nose-on fighter's lock breaks in the outer part of the ring
+// and rides the burst out in the inner half.
+export const JAMMER_MASKING_FACTOR = 3;
 
 // Cone-readout colours for the HUD status line: a live burst, the cooldown,
 // ready, and the standby the radar substitutes while the transmitter is off
@@ -909,6 +915,33 @@ export const CFAR_THRESHOLD_FACTOR = 1.0;
 // with nothing there at all.
 export const RADAR_FALSE_ALARM_RATE = 0.0006;
 
+// ── Engineering console (data/engineeringLog.ts, renderer/engineeringConsole.ts) ──
+// The narration of the signal path: every budget the sim already computes,
+// printed as a line. None of it feeds back into a detection outcome.
+
+// How far back the event log reaches (ms): the post-mortem at a verdict
+// replays the last minute, and nothing older is kept.
+export const ENGINEERING_LOG_WINDOW_MS = 60000;
+
+// Hard ceiling on retained events, whatever the window: an STT lock narrates
+// every half second, a busy search picture more. Oldest dropped first.
+export const ENGINEERING_LOG_MAX_EVENTS = 800;
+
+// How often a staring (STT) radar repeats an unchanged verdict (ms). STT runs
+// one dwell per frame, 60 a second; a line each would bury the console. A
+// verdict that changes (detected to rejected, servo saturated to caught up)
+// is narrated at once, an unchanged one only this often.
+export const ENGINEERING_STT_REPEAT_MS = 500;
+
+// Dwells of per-contact history kept on a track (Track.scanLog), oldest
+// dropped. A search sweep is one dwell, an STT frame is one: 24 spans the
+// last two dozen sweeps of a search picture, or the last 0.4 s of a lock.
+export const TRACK_SCAN_LOG_LENGTH = 24;
+
+// Lines the console shows of the log, and of a contact's page.
+export const ENGINEERING_CONSOLE_LINES = 14;
+export const ENGINEERING_CONSOLE_CONTACT_LINES = 8;
+
 // ── MTI / radial velocity (systems/modules/trackingComputer.ts) ─────────────
 // Two layers against clutter, the way a real set stacks them. The signal-level
 // one is the Doppler clutter filter (DOPPLER_* in the clutter section): each
@@ -982,6 +1015,12 @@ export const SURVEILLANCE_RANGE_PX = 2000;
 // Colour of the shared datalink picture (contacts + coverage ring + sweep line),
 // distinct from the player radar's own green returns.
 export const DATALINK_COLOR = 0x00aeef;
+
+// Colour of what the dish reads off the enemy's own net (claims, not echoes).
+export const INTERCEPTED_NET_COLOR = 0xff8c1a;
+// Share of a datalink transmission that must get through the gas for the dish to
+// read it. One way, and a short burst: below this it is noise.
+export const INTERCEPT_MIN_TRANSMISSION = 0.3;
 
 // ── Decoys ───────────────────────────────────────────────────────────────────
 export const decoySettings = {

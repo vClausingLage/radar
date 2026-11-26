@@ -1,6 +1,7 @@
 import Phaser from 'phaser';
 import { gamepadSettings } from '../settings';
 import MenuBackdrop from './menuBackdrop';
+import type { Difficulty } from '../controller/pilot';
 
 export type ScenarioKey = 'duel' | 'occluded' | 'skirmish';
 
@@ -15,6 +16,18 @@ const SCENARIOS: ScenarioOption[] = [
     { key: 'skirmish', label: 'Skirmish — mixed ships & asteroids' },
 ];
 
+// Free-play theatres: each one sim rule turned into a lesson, its own scene.
+const THEATRES: { key: string; label: string }[] = [
+    { key: 'Blind', label: 'BLIND' },
+    { key: 'Scree', label: 'SCREE' },
+    { key: 'TheDoor', label: 'THE DOOR' },
+    { key: 'Phantom', label: 'PHANTOM' },
+];
+
+// The opposition's pilots, easiest first; cycled by the one line under START.
+// Reaction bands and commit range follow it, never speed or sensors.
+const DIFFICULTIES: Difficulty[] = ['rookie', 'regular', 'veteran'];
+
 const CAMPAIGN: { key: string; label: string }[] = [
     { key: 'Level1', label: '1 — MULE TRAIN' },
     { key: 'Level2', label: '2 — SHEPHERD' },
@@ -23,11 +36,13 @@ const CAMPAIGN: { key: string; label: string }[] = [
 
 const CONTROLS = [
     'A / D  turn      W / S  throttle up / down',
-    'R  RWS search   X  RWS > TWS > IRST > EMCON',
+    'R  RWS search   V  TWS   X  RWS > TWS > IRST > EMCON',
     'E  lock (STT, or IRST in IRST)   ESC  break lock',
     'F  pick next target (lock and TWS shot go to it)',
     'Q  cycle missiles   1 / 2 / 3  VIM-177 / 220 / 90   SPACE  fire',
     'T  deploy chaff      J  jammer      I  IFF      M  menu',
+    'K  receiver video   G  engineering console',
+    'Turn rate follows throttle: stopped, the ship cannot turn',
     'C  ask Disco for a bogey dope (campaign)',
     'SHIFT + left click  set VIM-220 waypoint',
     'SHIFT + right click  clear VIM-220 waypoints',
@@ -58,6 +73,9 @@ const REPO_URL ='https://github.com/vClausingLage/radar';
 const MENU_DESIGN_W_PX = 460;
 const MENU_DESIGN_H_PX = 800;
 
+// The theatre buttons sit this far either side of the sheet's centre line.
+const THEATRE_COLUMN_OFFSET_PX = 100;
+
 const PAD = Phaser.Input.Gamepad.Configs.XBOX_360;
 
 // Padding (px) between a menu item and the cursor frame drawn around it.
@@ -69,6 +87,10 @@ const desktopApp = (window as unknown as { desktopApp?: { quit(): void } }).desk
 
 export default class StartMenu extends Phaser.Scene {
     private selected: ScenarioKey = 'duel';
+    // How hard the free-play and campaign opposition is flown, passed to the
+    // scene as init data. Kept on the instance, so it survives a return here.
+    private difficulty: Difficulty = 'regular';
+    private difficultyLine?: Phaser.GameObjects.Text;
     private scenarioButtons: Phaser.GameObjects.Text[] = [];
     // The menu items in pad order. A press is an emitted pointerdown, so pad and
     // touch run one code path per item.
@@ -114,7 +136,7 @@ export default class StartMenu extends Phaser.Scene {
         }).setOrigin(0.5);
 
         // Start button
-        const startButton = this.add.text(cx, 150, 'START GAME', {
+        const startButton = this.add.text(cx, 130, 'START GAME', {
             fontSize: '32px',
             color: '#ffffff',
             backgroundColor: '#000000',
@@ -122,7 +144,7 @@ export default class StartMenu extends Phaser.Scene {
         }).setOrigin(0.5).setInteractive();
 
         startButton.on('pointerdown', () => {
-            this.scene.start('Game', { scenario: this.selected });
+            this.scene.start('Game', { scenario: this.selected, difficulty: this.difficulty });
         });
         startButton.on('pointerover', () => {
             startButton.setStyle({ backgroundColor: '#00ff00', color: '#000000' });
@@ -131,28 +153,31 @@ export default class StartMenu extends Phaser.Scene {
             startButton.setStyle({ backgroundColor: '#000000', color: '#ffffff' });
         });
 
-        // Campaign — its own scenes, independent of the practice scenarios.
-        this.add.text(cx, 410, 'CAMPAIGN', {
-            fontSize: '18px',
-            color: '#888888',
-        }).setOrigin(0.5);
-        const campaignButtons = CAMPAIGN.map((level, i) => this.createCampaignButton(cx, 448 + i * 44, level.label, level.key));
-
-        // One versus two — its own scene, a two-ship hostile flight closing head-on.
-        campaignButtons.push(this.createCampaignButton(cx, 448 + CAMPAIGN.length * 44 + 16, 'ONE VERSUS TWO', 'OneOnOne'));
+        // Difficulty: one line, a click (or A) steps rookie > regular > veteran.
+        this.difficultyLine = this.add.text(cx, 184, '', {
+            fontSize: '16px',
+            color: '#ffffff',
+            backgroundColor: '#000000',
+            padding: { x: 14, y: 4 },
+        }).setOrigin(0.5).setInteractive();
+        this.difficultyLine.on('pointerdown', () => {
+            this.difficulty = DIFFICULTIES[(DIFFICULTIES.indexOf(this.difficulty) + 1) % DIFFICULTIES.length];
+            this.refreshDifficultyLine();
+        });
+        this.refreshDifficultyLine();
 
         // Scenario selector (under Start)
-        this.add.text(cx, 220, 'SCENARIO', {
-            fontSize: '18px',
+        this.add.text(cx, 212, 'SCENARIO', {
+            fontSize: '16px',
             color: '#888888',
         }).setOrigin(0.5);
 
         SCENARIOS.forEach((scenario, i) => {
-            const button = this.add.text(cx, 258 + i * 44, scenario.label, {
-                fontSize: '20px',
+            const button = this.add.text(cx, 242 + i * 36, scenario.label, {
+                fontSize: '18px',
                 color: '#ffffff',
                 backgroundColor: '#000000',
-                padding: { x: 16, y: 8 },
+                padding: { x: 16, y: 4 },
             }).setOrigin(0.5).setInteractive();
 
             button.on('pointerdown', () => {
@@ -171,11 +196,34 @@ export default class StartMenu extends Phaser.Scene {
         });
         this.refreshScenarioButtons();
 
+        // Theatres: a 2x2 grid of launch buttons, each its own scene.
+        this.add.text(cx, 356, 'THEATRES', {
+            fontSize: '16px',
+            color: '#888888',
+        }).setOrigin(0.5);
+        const theatreButtons = THEATRES.map((theatre, i) =>
+            this.createCampaignButton(cx + (i % 2 === 0 ? -THEATRE_COLUMN_OFFSET_PX : THEATRE_COLUMN_OFFSET_PX), 386 + Math.floor(i / 2) * 36, theatre.label, theatre.key, 18));
+
+        // Campaign — its own scenes, independent of the practice scenarios.
+        this.add.text(cx, 468, 'CAMPAIGN', {
+            fontSize: '16px',
+            color: '#888888',
+        }).setOrigin(0.5);
+        const campaignButtons = CAMPAIGN.map((level, i) => this.createCampaignButton(cx, 498 + i * 36, level.label, level.key, 18));
+
+        // One versus two — its own scene, a two-ship hostile flight closing head-on —
+        // and Escort, the player leading a friendly wingman on a datalink, beside it.
+        const rowY = 498 + CAMPAIGN.length * 36;
+        campaignButtons.push(
+            this.createCampaignButton(cx - THEATRE_COLUMN_OFFSET_PX, rowY, 'ONE VERSUS TWO', 'OneOnOne', 18),
+            this.createCampaignButton(cx + THEATRE_COLUMN_OFFSET_PX + 40, rowY, 'ESCORT', 'Escort', 18),
+        );
+
         const controlsButton = this.createMenuButton(cx, 660, 'CONTROLS', () => this.toggleControlsPanel());
 
         this.createRepoLink();
 
-        this.padItems = [startButton, ...this.scenarioButtons, ...campaignButtons, controlsButton];
+        this.padItems = [startButton, this.difficultyLine, ...this.scenarioButtons, ...theatreButtons, ...campaignButtons, controlsButton];
         if (desktopApp) this.padItems.push(this.createMenuButton(cx, 716, 'QUIT', desktopApp.quit));
         this.controlsPanel = this.createControlsPanel();
         this.setupPadCursor();
@@ -312,18 +360,22 @@ export default class StartMenu extends Phaser.Scene {
         logo.setAlpha(0.7);
     }
 
-    private createCampaignButton(x: number, y: number, label: string, sceneKey: string): Phaser.GameObjects.Text {
+    private createCampaignButton(x: number, y: number, label: string, sceneKey: string, fontPx = 20): Phaser.GameObjects.Text {
         const button = this.add.text(x, y, label, {
-            fontSize: '20px',
+            fontSize: `${fontPx}px`,
             color: '#ffffff',
             backgroundColor: '#000000',
-            padding: { x: 20, y: 10 },
+            padding: { x: 16, y: 4 },
         }).setOrigin(0.5).setInteractive();
 
-        button.on('pointerdown', () => this.scene.start(sceneKey));
+        button.on('pointerdown', () => this.scene.start(sceneKey, { difficulty: this.difficulty }));
         button.on('pointerover', () => button.setStyle({ backgroundColor: '#00ff00', color: '#000000' }));
         button.on('pointerout', () => button.setStyle({ backgroundColor: '#000000', color: '#ffffff' }));
         return button;
+    }
+
+    private refreshDifficultyLine(): void {
+        this.difficultyLine?.setText(`DIFFICULTY  < ${this.difficulty.toUpperCase()} >`);
     }
 
     private refreshScenarioButtons(): void {

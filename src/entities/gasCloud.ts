@@ -57,6 +57,11 @@ export class GasCloud extends Phaser.GameObjects.Container {
     private readonly puffs: Puff[] = [];
     // 0..1 — how far the gas has spread from `from` towards `to`.
     private progress = 0;
+    // How fast the whole cloud slides (px/s), how far it may go, and how far it
+    // has gone from where it was laid. Kinematic: nothing pushes it or stops it.
+    private drift: { velocity: Vector2; limitPx: number } | null = null;
+    private drifted: Vector2 = { x: 0, y: 0 };
+    private lastUpdateAt: number;
 
     constructor(params: GasCloudParams) {
         super(params.scene, params.from.x, params.from.y);
@@ -65,6 +70,7 @@ export class GasCloud extends Phaser.GameObjects.Container {
         this.density = params.density ?? gasCloudSettings.DENSITY;
         this.spreadMs = params.spreadMs ?? gasCloudSettings.SPREAD_MS;
         this.createdAt = params.scene.time.now;
+        this.lastUpdateAt = this.createdAt;
         this.spine = { x: params.to.x - params.from.x, y: params.to.y - params.from.y };
         this.spineLength = Math.hypot(this.spine.x, this.spine.y);
         this.progress = this.spreadMs > 0 ? 0 : 1;
@@ -89,9 +95,35 @@ export class GasCloud extends Phaser.GameObjects.Container {
         };
     }
 
+    // Set the cloud sliding: `velocity` in px/s, until it is `limitPx` from where
+    // it was laid. The capsule moves with the picture, so every sensor (and the
+    // clutter the radars log for it) follows without being told.
+    startDrift(velocity: Vector2, limitPx: number): void {
+        this.drift = { velocity, limitPx };
+    }
+
+    // How far the cloud has slid from where it was laid.
+    driftOffset(): Vector2 {
+        return { x: this.drifted.x, y: this.drifted.y };
+    }
+
+    private advanceDrift(seconds: number): void {
+        if (!this.drift) return;
+        const { velocity, limitPx } = this.drift;
+        const next = { x: this.drifted.x + velocity.x * seconds, y: this.drifted.y + velocity.y * seconds };
+        const far = Math.hypot(next.x, next.y);
+        const keep = far > limitPx ? limitPx / far : 1;
+        const moved = { x: next.x * keep - this.drifted.x, y: next.y * keep - this.drifted.y };
+        this.drifted = { x: next.x * keep, y: next.y * keep };
+        this.setPosition(this.x + moved.x, this.y + moved.y);
+        if (keep < 1) this.drift = null;
+    }
+
     // Advance the spread and churn the puffs. Driven from the scene's update
     // loop, like the chaff clouds, rather than from a Phaser update list.
     update(now: number): void {
+        this.advanceDrift(Math.max(0, now - this.lastUpdateAt) / 1000);
+        this.lastUpdateAt = now;
         if (this.spreadMs > 0) {
             this.progress = Phaser.Math.Clamp((now - this.createdAt) / this.spreadMs, 0, 1);
         }

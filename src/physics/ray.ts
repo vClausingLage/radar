@@ -84,6 +84,25 @@ export class Ray {
     return this.getBodyParts(target).some(part => Phaser.Geom.Polygon.Contains(part, point.x, point.y));
   }
 
+  // How far (px) a point is from a body's skin: 0 inside it.
+  distanceToBody(target: RayTarget, point: { x: number; y: number }): number {
+    if (this.contains(target, point)) return 0;
+    let nearest = Infinity;
+    for (const polygon of this.getBodyParts(target)) {
+      const pts = polygon.points;
+      let prev = pts[pts.length - 1];
+      for (const cur of pts) {
+        const ex = cur.x - prev.x;
+        const ey = cur.y - prev.y;
+        const lenSq = ex * ex + ey * ey || 1;
+        const t = Phaser.Math.Clamp(((point.x - prev.x) * ex + (point.y - prev.y) * ey) / lenSq, 0, 1);
+        nearest = Math.min(nearest, Math.hypot(point.x - (prev.x + ex * t), point.y - (prev.y + ey * t)));
+        prev = cur;
+      }
+    }
+    return nearest;
+  }
+
   // Unit normal of the polygon edge a hit point lies on. Phaser's intersection
   // reports only the point, so the edge is found again as the one nearest to
   // it. Orientation is not resolved (winding is not guaranteed); callers that

@@ -51,6 +51,11 @@ const RAIDER_DELAY_MS = 25000;
 // this level failed 3 runs in 8 with her merely being fetched.
 const PICKET_KEEP_CLEAR_PX = LANTERN_ALONG_PX + 900 - RAIDER_ALONG_PX;
 
+// Weather: the band slides back, off the pad's side, taking the picket line with
+// it. A crawl: it buys the rescue a little time and moves the no-go line.
+const GAS_DRIFT_PX_PER_S = 0.25;
+const GAS_DRIFT_LIMIT_PX = 80;
+
 type Phase = 'search' | 'alongside' | 'tow' | 'home';
 
 // Campaign — Level 2, "Shepherd". A survey ship, Lantern 5, came off worst
@@ -132,7 +137,8 @@ export default class Level2 extends CampaignLevel {
     }
 
     protected onAirborne(): void {
-        this.radio?.say('l2-airborne', 'l2-tasking');
+        this.radio?.say('l2-airborne', 'l2-tasking', 'l2-gas');
+        this.recedeGas(GAS_DRIFT_PX_PER_S, GAS_DRIFT_LIMIT_PX);
     }
 
     protected onFriendlyIdentified(): void {

@@ -7,9 +7,11 @@ import { Ray } from "../physics/ray";
 import { Radar } from "../radar/systems/radar";
 import { RadarRenderer } from "../radar/renderer/radarRenderer";
 import { Track } from "../radar/data/track";
+import type { FlightDatalink } from "../radar/systems/modules/flightDatalink";
+import { gasTransmission } from "../radar/data/signalPath";
 import { Entity, GasVolume, RadarHost, Terrain } from "../radar/data/types";
 import { Vector2 } from "../types";
-import { SURVEILLANCE_RANGE_PX } from "../radar/data/radarGameSettings";
+import { INTERCEPT_MIN_TRANSMISSION, SURVEILLANCE_RANGE_PX } from "../radar/data/radarGameSettings";
 
 // Where the dish stands on the rock. Its pedestal's foot is at this fraction
 // of the dish texture — the base is not centred under the reflector, the
@@ -54,8 +56,10 @@ export class DishRadarStation implements RadarHost {
     // renderer, so it sweeps silently — this paints its tracks off-board.
     private readonly datalink = new RadarRenderer();
     private readonly range = SURVEILLANCE_RANGE_PX;
+    // The enemy net the station is reading, if it has found one (interceptNet).
+    private interceptedNet: FlightDatalink | null = null;
 
-    constructor(scene: Phaser.Scene, position: Vector2, bodyRadius = 130) {
+    constructor(private readonly scene: Phaser.Scene, position: Vector2, bodyRadius = 130) {
         this.rock = scene.add.asteroid({
             position,
             direction: 0,
@@ -146,6 +150,14 @@ export class DishRadarStation implements RadarHost {
         return this.radar.getTracks();
     }
 
+    // Listen in on an enemy flight's datalink. The dish is an antenna, and a net
+    // is a transmission like any other: its participants' own position reports
+    // are passed to the player as orange corners. They are claims - what the net
+    // says about itself, true or not - while the cyan diamonds are echoes.
+    interceptNet(net: FlightDatalink): void {
+        this.interceptedNet = net;
+    }
+
     // Sweep the dish and paint the shared picture. `ships` are the targets to
     // detect; `terrain` are the occluders — the whole scene list, the rock
     // under the dish included, so what is behind the rock stays dark to the
@@ -169,6 +181,11 @@ export class DishRadarStation implements RadarHost {
         this.datalink.renderDatalinkSweep(graphics, origin, bearing, this.range);
         for (const track of this.radar.getTracks()) {
             this.datalink.renderDatalinkContact(graphics, track);
+        }
+        for (const { pos } of this.interceptedNet?.onAir(this.scene.time.now) ?? []) {
+            const heard = Math.hypot(pos.x - origin.x, pos.y - origin.y) <= this.range
+                && gasTransmission(origin, pos, gasVolumes) >= INTERCEPT_MIN_TRANSMISSION;
+            if (heard) this.datalink.renderInterceptedParticipant(graphics, pos);
         }
     }
 

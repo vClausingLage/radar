@@ -121,6 +121,24 @@ const CLIPS = {
   "gci-900": { voice: "gci", text: "nine hundred" },
   "gci-1000": { voice: "gci", text: "one thousand" },
 
+  // ── GCI — declarations and picture vocabulary ──────────────────────────
+  // gci-bogey / gci-friendly are already stitched into the campaign
+  // declarations (SupportRadarComms) and skipped until recorded. The rest is
+  // the wider brevity set the GCI scripts (docs/gci-comms.md) draw on.
+  "gci-bogey": { voice: "gci", text: "bogey" },
+  "gci-friendly": { voice: "gci", text: "friendly" },
+  "gci-bandit": { voice: "gci", text: "bandit" },
+  "gci-contact": { voice: "gci", text: "contact" },
+  "gci-faded": { voice: "gci", text: "faded" },
+  "gci-group": { voice: "gci", text: "group" },
+  "gci-bullseye": { voice: "gci", text: "bullseye" },
+  "gci-vector": { voice: "gci", text: "vector" },
+  "gci-come-left": { voice: "gci", text: "come left" },
+  "gci-come-right": { voice: "gci", text: "come right" },
+  "gci-commit": { voice: "gci", text: "commit" },
+  "gci-spike": { voice: "gci", text: "spike" },
+  "gci-threat": { voice: "gci", text: "threat" },
+
   // ── Player — new radio-call vocabulary ─────────────────────────────────
   "plr-disco": { voice: "player", text: "Disco" },
   "plr-flatspin": { voice: "player", text: "Flatspin" },
@@ -128,6 +146,16 @@ const CLIPS = {
   // Missile-launch brevity call ("Flatspin 1-1, fox one/three" — the digit
   // reuses the existing 'one'/'three' RadarVoice clips).
   "plr-fox": { voice: "player", text: "Fox" },
+  // Missile lifecycle (MissileCallout): motor out short of anything, and the
+  // STT lock lost with a VIM-177 still flying.
+  "plr-missile-burnout": { voice: "player", text: "Missile burnout" },
+  "plr-lock-lost": { voice: "player", text: "Lock lost" },
+  "plr-ballistic": { voice: "player", text: "Ballistic" },
+  // BRA confidence tiers (RadarVoice): a young track, then the same track
+  // once the tracker believes it. Without both recorded the voice keeps its
+  // single "new radar contact" call.
+  "plr-radar-contact": { voice: "player", text: "Radar contact" },
+  "plr-track-confirmed": { voice: "player", text: "Track confirmed" },
 };
 
 async function generateGpt(text) {

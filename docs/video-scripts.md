@@ -12,8 +12,7 @@ drückt.
   Matter die Kollisionsumrisse (`src/main.ts`), und über jedem KI-Schiff steht
   das Debug-Label (`AI 3 A STATIC [PATROL] …`). `pnpm build && pnpm preview`
   oder die deployte Seite zeigen das saubere Bild.
-- Im Build fliegen Kreuzer immer mit der **gescripteten Doktrin**. Jev
-  (`CRUISER_BRAIN: 'jev'`) gibt es nur im DEV-Server. Für One vs Two heißt das,
+- Kreuzer fliegen immer mit der **gescripteten Doktrin**. Für One vs Two heißt das,
   dass der Kampf jedes Mal nach denselben Regeln läuft. Nur die Persönlichkeit
   (aggressiv/defensiv) wird pro Schiff ausgewürfelt.
 - Das Briefing bleibt 25 s stehen. Entweder lässt du es im ersten Shot stehen

@@ -1,13 +1,24 @@
 import Phaser from 'phaser';
 import { Radar } from '../radar/systems/radar';
-import { RWR_SEEKER_KEY_PREFIX } from '../radar/systems/modules/rwr';
-import { Target } from '../entities/ship';
-import { Track, iffStateOf } from '../radar/data/track';
-import { world } from '../settings';
+import { Ship, Target } from '../entities/ship';
+import { Track } from '../radar/data/track';
+import { archetypeSettings, difficultySettings, world, fragSettings } from '../settings';
+import type { ArchetypeDoctrine, DifficultyLevel } from '../settings';
 import { rwrHorizonPx } from '../radar/data/signalPath';
-import { ANTENNA_AZIMUTH_DEG_BY_MODE, RADAR_DEFAULT_RANGE_PX } from '../radar/data/radarGameSettings';
+import { ANTENNA_AZIMUTH_DEG_BY_MODE, ANTENNA_SWEEP_STEP_DEG, RADAR_DEFAULT_RANGE_PX, RWR_TWS_REVISIT_MS } from '../radar/data/radarGameSettings';
 import type { WorldSize } from '../types';
-import { Flight, FlightBriefing, FlightRole, FlightTactic, Orders } from './flight';
+import type { Archetype, Difficulty } from './pilot';
+import { Flight, FlightRole, Orders } from './flight';
+import { PilotTiming, rollTiming } from './pilotTiming';
+import { Countermeasures, JAM_AIM_RANGE_PX } from './countermeasures';
+import { Ambush } from './ambush';
+import { BearingHunt } from './bearingHunt';
+import { EmitterLocator } from '../radar/systems/modules/emitterLocator';
+import type { RwrContact } from '../radar/systems/modules/rwr';
+import { CoverPilot } from './coverPilot';
+import type { CoverPlan, CoverThreat } from './coverScout';
+import { IrInterceptor } from './irInterceptor';
+import { PlayerModel } from './playerModel';
 
 // Behaviour states. The engagement flow is a cycle rather than a single state:
 //   (HUNT →) INVESTIGATE → ENGAGE (shoot) → CRANK (support + open range) → SKATE (bug out)
@@ -24,11 +35,8 @@ enum AIState {
     HUNT,        // No contact, but an enemy radar was heard — fly down its bearing
     FORMATION,   // Wingman: hold station on the flight lead
     REACQUIRE,   // Flight member lost its own contact mid-attack — turn back to where it was
+    AMBUSH,      // Stalker: waits in EMCON, in cover, and pops the transmitter for one shot
 }
-
-// What a tactician may choose between. FORMATION is the wingman's standing
-// order, not a judgement call: only the lead is ever asked.
-export type TacticalStateName = Exclude<keyof typeof AIState, 'FORMATION'>;
 
 type Personality = 'aggressive' | 'defensive';
 
@@ -36,66 +44,7 @@ type Personality = 'aggressive' | 'defensive';
 // it holds position and heading, but its radar, jammer and weapons work normally.
 export type UnitActivity = 'active' | 'inactive';
 
-// The tactical judgement a controller can defer to in place of its scripted
-// state rules: JevTactician, or a stub in the tests. Asked every frame; null
-// means "no opinion this frame", and the scripted doctrine decides.
-//
-// The lead of a flight is also offered the flight's plan: `legalTactics` are the
-// tactics that are possible now, and the answer comes back through
-// adviseFlightTactic - one request can carry both questions. Only a lead is ever
-// asked (see consulted()).
-export interface Tactician {
-    advise(
-        picture: TacticalPicture, legal: TacticalStateName[], legalTactics?: FlightTactic[],
-    ): TacticalStateName | null;
-    adviseFlightTactic?(picture: TacticalPicture, legalTactics: FlightTactic[]): FlightTactic | null;
-    getDebugLabel(): string;
-    destroy(): void;
-}
-
-// What the unit knows, in words, for a JevTactician to judge. Ranges and angles
-// are banded here because Jev reasons over categories, not coordinates. Built
-// only from our own radar, RWR and stores — never from the entity list — so a
-// Jev-flown ship is exactly as blind as a scripted one.
-export type TacticalPicture = {
-    currentState: TacticalStateName;
-    personality: Personality;
-    radarMode: string;
-    contact: 'none' | 'new track' | 'mature track';
-    contactRange: 'no contact' | 'inside missile range' | 'outside missile range';
-    contactBearing: 'no contact' | 'on the nose' | 'off the nose' | 'behind us';
-    // What IFF has said about the contact. 'no IFF reply' is unknown, not a
-    // declaration of hostility: nothing answered the question. A friendly
-    // reply keeps a track out of the AI's contact list altogether, so that
-    // word is for completeness - a doctrine never has to be told not to
-    // shoot a friend.
-    contactIff: 'no contact' | 'not interrogated' | 'no IFF reply' | 'friendly IFF reply';
-    firingSolution: boolean;
-    selectedWeapon: 'VIM-220 fire-and-forget' | 'VIM-177 semi-active, needs our lock held' | 'none left';
-    missilesLeft: number;
-    ourMissileInFlight: boolean;
-    skate: 'not skating' | 'still opening range' | 'range opened';
-    rwr: 'silent' | 'searched by enemy radar' | 'locked by enemy fire-control radar';
-    // The bearing an enemy radar was last heard on, kept after the RWR
-    // contact itself has aged out — what HUNT flies down.
-    emitterHeard: 'never' | 'heard just now' | 'heard a while ago';
-    missileInbound: boolean;
-    chaffLeft: number;
-    jammerReady: boolean;
-    nearWorldEdge: boolean;
-    // The flight, for a lead: what its wingman reports on the link, the plan in
-    // force and how many groups the link shows. 'no wingman' / 'no flight' for a
-    // ship that flies alone. Words, as everything here: the wingman's position
-    // never reaches the tactician.
-    wingman: FlightBriefing['wingman'] | 'no wingman';
-    wingmanMissiles: number;
-    flightTactic: FlightTactic | 'no flight';
-    groupsOnLink: FlightBriefing['groupsOnLink'];
-};
-
 // ── Tunables ───────────────────────────────────────────────────────────────
-const FIRE_COOLDOWN_MS = 2500;
-const STT_LOCK_DELAY_MS = 2500;       // lock must be held this long before firing
 // A shot is only worth taking inside the weapon's reach. The scope's ring (700)
 // is further out than a missile flies (nominally 450 for a VIM-220, 504 for a
 // VIM-177), so a pilot that fired the moment a track reached the ring spent
@@ -105,7 +54,6 @@ const STT_LOCK_DELAY_MS = 2500;       // lock must be held this long before firi
 // few px first). Launch on remote is not held to this: it rides the ring.
 const FIRE_RANGE_FRACTION = 1.0;
 const INVESTIGATE_STT_MIN_AGE = 2;    // wait ~2 scans of a track before locking it
-const CRANK_DURATION_MS = 6000;       // how long to support/crank after a shot
 // Whenever a pilot turns its nose off a contact it holds on its own radar - a
 // crank, a bracket's split - it keeps the contact this far (deg) inside the
 // edge of the cone the radar can hold it in (Radar.holdingHalfAzimuthDeg): 30°
@@ -122,9 +70,6 @@ const REACQUIRE_MEMORY_MS = 10000;
 // ... and stops looking once it has flown this close to the remembered point:
 // whatever was there has moved on and the search found nothing.
 const REACQUIRE_ARRIVAL_PX = 150;
-const SKATE_MS_AGGRESSIVE = 3000;
-const SKATE_MS_DEFENSIVE = 6000;
-const DECOY_COOLDOWN_MS = 1200;       // min gap between chaff drops
 const PATROL_LEG_PX = 500;            // straight leg of the search ladder
 const PATROL_STEP_PX = 150;           // sideways step between legs
 const PATROL_MARGIN_PX = 300;         // keep the ladder this far off the world edge
@@ -139,22 +84,77 @@ const ROUTE_ARRIVAL_PX = 60;          // a fixed route's destination counts as r
 // not on a clock: at cruise speed a timer short of the horizon turns back
 // before the emitter could even be reached.
 const HUNT_LOOKAHEAD_PX = 200;        // steer for a point this far down the line, to fly onto it
-const HUNT_RECENT_MS = 4000;          // heard within this = "heard just now" in the picture
-// A defensive hunter approaches with its transmitter off — listening is
-// silent, radiating would give it away — and only turns its radar on this
-// long into the hunt, hopefully close enough to paint what it heard.
-const HUNT_PASSIVE_MS = 8000;
+
+// ── Pilot doctrine (decision_tree.md, "Archetypes") ────────────────────────
+// The timings above are the base figures; each pilot scales them by its own
+// band (settings.archetypeSettings x difficultySettings). What follows is
+// doctrine shared by every pilot that uses it.
+
+// How far a feint swings: a gambler's crank runs normally to FEINT_START of its
+// length, then holds the far side of the beam until FEINT_BACK, then returns
+// to its own side for the rest - across the target's beam and back.
+const FEINT_START = 0.25;
+const FEINT_BACK = 0.75;
+// Approach shaping (closeOn). A VIM-177 is guided on the shooter's own lock to
+// the end, so it comes in on a collision course: the aim point leads a moving
+// track by this share of the range. A VIM-220 is fire-and-forget, so it comes
+// in 'lagging' to one side of the line of sight, which keeps the closing rate
+// moderate and the contact inside the TWS cone as the track matures inside the
+// ring rather than arriving at it.
+const APPROACH_LEAD_FRACTION = 0.2;
+const APPROACH_220_OFFSET_DEG = 12;
+const APPROACH_220_SLOW_FACTOR = 0.7;     // throttle while a track is still maturing short of reach
+const COVER_HOLD_SPEED = 0;            // throttle fraction while sheltering: hold station (a drifting hull would fly on into the rock it hides behind)
+const BREAK_ARRIVAL_PX = 80;          // a break's cover point counts as reached this close
+// The player model's memory of "just before": a lock heard this recently makes a
+// following missile a shot off a lock; an emitter heard this recently makes a
+// seeker an announced one.
+const SHOT_ORIGIN_MEMORY_MS = 6000;
+// A contact within this much (deg) of nose-on that makes no sound on the RWR for
+// this long is taken to be closing on a passive sensor.
+const SILENT_CLOSER_ASPECT_DEG = 45;
+const SILENT_CLOSER_MS = 15000;
+// Heard, not held (BearingHunt). The baseline leg: this far off the bearing, most
+// of the way across it (the fix comes from the sideways part) but still closing.
+const CROSS_OFFSET_DEG = 70;
+// A fix is crossed as if the emitter stood still: search this much past it.
+const FIX_SEARCH_MARGIN = 1.3;
+// Working a track (TrackWork). A contact heading within this much of us is
+// closing; a holder waits this long for one to come, and inside reach comes no
+// nearer than this share of it.
+const HOLD_CLOSING_ASPECT_DEG = 60;
+const HOLD_WAIT_MS = 30000;
+const HOLD_INSIDE_FRACTION = 0.9;
+// An ambusher in cover turns to the last track it saw, from memory: this long
+// before it is stale, or until it has come this close.
+const STALK_MEMORY_MS = 60000;
+const STALK_ARRIVAL_PX = 150;
+// Lying in wait (B.4): arrived on the ground this close (px), and patient for
+// this long there.
+const LAIR_ARRIVAL_PX = 25;
+const LAIR_WAIT_MS = 45000;
+const OWN_CLOUD_PX = 150;             // a cloud this close to one of ours, or to a mate, is ours
+const ASPECT_SAMPLE_MS = 2000;        // one approach-aspect observation per this
 
 export class AiUnitController {
     private state: AIState = AIState.PATROL;
     private readonly personality: Personality;
+    private readonly archetype: Archetype;
+    private readonly doctrine: ArchetypeDoctrine;
+    private readonly level: DifficultyLevel;
+    // Per-ship variance comes from here, seeded by the ship's id so a scene
+    // replays: the global Math.random stream the seeded tests share is never
+    // drawn from by a pilot's timing.
+    private readonly rng: Phaser.Math.RandomDataGenerator;
+    private readonly timing: PilotTiming;
+    // A scene's rubber band on how fast the pilots react (1 = as drawn).
+    private reactionBias = 1;
 
     private readonly scene: Phaser.Scene;
     private readonly ship: Target;
     private turnRate: number;
     private readonly radar: Radar | null;
     private readonly activity: UnitActivity;
-    private readonly tactician: Tactician | null;
 
     private debugText?: Phaser.GameObjects.Text;
 
@@ -173,7 +173,7 @@ export class AiUnitController {
     // The flight this ship belongs to, and which half of it. A wingman flies
     // FORMATION on its lead for as long as the lead lives; if it dies the wing
     // drops back to the ordinary doctrine as a single ship.
-    private flight: Flight | null = null;
+    private flight: Flight<Ship> | null = null;
     private flightRole: FlightRole = 'lead';
     private wasInFormation = false;
     // Fraction of cruise speed the throttle is set to this frame (a wingman
@@ -192,10 +192,6 @@ export class AiUnitController {
     // What the flight's tactic lets this ship do this frame (decision_tree.md,
     // "Flights"). Outside a flight: no limits.
     private orders: Orders = { tactic: 'formation', mayShoot: true, silent: false };
-    // The picture last handed to the tactician: the flight's plan is asked of it
-    // later in the frame (Flight.review), about the same moment.
-    private lastPicture: TacticalPicture | null = null;
-
     // Last known contact position, so SKATE/EVADE can flee a direction even after
     // the lock (and thus the live track) is gone.
     private lastTargetPos: { x: number; y: number } | null = null;
@@ -203,7 +199,50 @@ export class AiUnitController {
     // turns back to. Only our own track counts - a link cue was never ours to
     // lose - and it is forgotten on purpose when we turn away (SKATE, EVADE).
     private lastOwnContact: { pos: { x: number; y: number }; seenAt: number } | null = null;
-    private nextDecoyAt = 0;
+    // When the current lock warning was first heard (reaction latency counts
+    // from it), or null with no lock.
+    private lockHeardAt: number | null = null;
+    // When this engagement began, for the VIM-220 commit delay.
+    private engageSince = 0;
+    // Which side a VIM-220 approach lags to (+1/-1).
+    private approachSide = 1;
+
+    // The pilot's hardware doctrine and senses, each its own subsystem class:
+    // chaff and jammer, the chart (B.1-B.3), what this fight has taught it about
+    // the opponent (A.2), and the silent IR sensor discipline (D.2).
+    private readonly cm: Countermeasures;
+    private readonly ambush: Ambush;
+    private readonly bearingHunt: BearingHunt;
+    private readonly locator = new EmitterLocator();
+    // Where a stalker last held a contact on its own radar, course and speed
+    // (px/ms) then: what it closes on in the dark.
+    private datum: { pos: { x: number; y: number }; dirDeg: number; speed: number; at: number } | null = null;
+    // The ground an ambush waits on: picked on entry and kept, with when the
+    // wait is over (it starts on arrival).
+    private lair: { plan: CoverPlan; until: number; arrived: boolean; looks: number } | null = null;
+    private holdWaitSince: number | null = null;
+    private crossSide: number | null = null;
+    private holdSeenAt = -Infinity;
+    private readonly cover: CoverPilot;
+    private readonly model = new PlayerModel();
+    private readonly interceptor: IrInterceptor;
+    // Flying the silent IR doctrine this frame (D.2).
+    private irMode = false;
+    // Which seeker is being heard and since when, for the player model.
+    private modelSarhSeen = false;
+    private modelSeekerSeen = false;
+    private modelJamSeen = false;
+    private lastAspectAt = 0;
+    // How far the chaff sightings have been counted, and how long a contact has
+    // closed on us without a sound on the RWR.
+    private chaffCountedTo = 0;
+    private silentCloserSince: number | null = null;
+    private lastLockSeenAt = -Infinity;
+    private evadeSawSeeker = false;
+    // The beam heading while searched in clutter (B.3), or null.
+    private notchHeading: number | null = null;
+    // Crippled by a blast (G.4), and the parting cloud already laid.
+    private limping = false;
 
     // Last enemy platform radar the RWR heard: the bearing, when, and the line
     // segment it must lie on (from where we heard it, `lengthPx` down the
@@ -213,6 +252,8 @@ export class AiUnitController {
         heardAt: number;
         from: { x: number; y: number };
         lengthPx: number;
+        kind: RwrContact['kind'];
+        tracked: boolean;
     } | null = null;
     private huntStartedAt = 0;
 
@@ -232,21 +273,39 @@ export class AiUnitController {
         turnRate?: number;
         radar?: Radar | null;
         activity?: UnitActivity;
-        // Optional tactical judgement in place of the scripted state rules.
-        // Without one (haulers, production builds) the doctrine below decides.
-        tactician?: Tactician | null;
+        // The doctrine this pilot flies; unset, the coin flip picks one.
+        archetype?: Archetype;
+        difficulty?: Difficulty;
     }) {
         this.scene = params.scene;
         this.ship = params.ship;
         this.turnRate = params.turnRate ?? 0;
         this.radar = params.radar ?? null;
         this.activity = params.activity ?? 'active';
-        this.tactician = params.tactician ?? null;
-        // Cargo is always defensive; cruisers get a coin-flip personality so both
-        // aggressive and defensive behaviours show up in a scene.
-        this.personality = this.ship.shipType === 'cargo'
-            ? 'defensive'
-            : (Phaser.Math.Between(0, 1) === 0 ? 'aggressive' : 'defensive');
+        // Cargo is always a grinder (defensive, never feints or ambushes). A
+        // cruiser flies the archetype its scene gave it; with none, the one
+        // coin flip that has always decided its personality now picks between
+        // the two doctrines that personality used to mean: aggressive is the
+        // hunter, defensive the grinder. That is the only draw from the global
+        // random stream; a scene that names the archetype draws nothing.
+        this.archetype = this.ship.shipType === 'cargo'
+            ? 'grinder'
+            : params.archetype ?? (Phaser.Math.Between(0, 1) === 0 ? 'hunter' : 'grinder');
+        this.doctrine = archetypeSettings[this.archetype];
+        this.personality = this.doctrine.personality;
+        this.level = difficultySettings[params.difficulty ?? 'regular'];
+        this.rng = new Phaser.Math.RandomDataGenerator([`pilot-${this.ship.id}`]);
+        this.timing = rollTiming(this.doctrine, this.level, this.rng);
+        this.approachSide = this.rng.pick([-1, 1]);
+        this.cm = new Countermeasures({
+            scene: this.scene, ship: this.ship, radar: this.radar, doctrine: this.doctrine, level: this.level,
+            turnRate: this.turnRate, jittered: ms => this.jittered(ms), missilesLeft: () => this.missilesLeft(),
+            reactionMs: () => this.reactionMs(),
+        });
+        this.ambush = new Ambush(this.radar, ms => this.jittered(ms));
+        this.bearingHunt = new BearingHunt(this.doctrine.rwrResponse, ms => this.jittered(ms));
+        this.cover = new CoverPilot(this.ship, this.scene, this.turnRate);
+        this.interceptor = new IrInterceptor(this.radar, () => this.scene.time.now);
 
         this.createDebugText();
         // A stationary unit has no route to fly.
@@ -265,29 +324,48 @@ export class AiUnitController {
     destroy(): void {
         this.debugText?.destroy();
         this.debugText = undefined;
-        this.tactician?.destroy();
-        // A lead's advisor closure points back at this controller — unhook it,
-        // so a flight that outlives the brain never consults one that is gone.
-        if (this.flightRole === 'lead') this.flight?.setTacticAdvisor(null);
     }
 
     // Fly as one half of a flight. Radar wiring (the datalink) is the
     // factory's job; this only gives the controller its role.
-    public joinFlight(flight: Flight, role: FlightRole): void {
+    public joinFlight(flight: Flight<Ship>, role: FlightRole): void {
         this.flight = flight;
         this.flightRole = role;
-        // The lead's tactician can name the flight's plan; the wing has none.
-        if (role !== 'lead') return;
-        const tactician = this.consulted();
-        flight.setTacticAdvisor(tactician?.adviseFlightTactic
-            ? legal => this.lastPicture ? tactician.adviseFlightTactic?.(this.lastPicture, legal) ?? null : null
-            : null);
+        // The lead's chart is the flight's, for the wing's break (F.1).
+        if (role === 'lead') {
+            flight.setCoverScout(this.cover.scout);
+            flight.setLeadArchetype(this.archetype);
+        }
     }
 
-    // The tactician this ship defers to: none for a wingman. A wing flies the
-    // lead's plan and the scripted doctrine; only the lead is ever asked.
-    private consulted(): Tactician | null {
-        return this.flight !== null && this.flightRole === 'wing' ? null : this.tactician;
+    // This pilot's drawn timings, and the doctrine it flies (tests, DEV label).
+    public getTiming(): Readonly<PilotTiming> {
+        return this.timing;
+    }
+
+    // What this fight has taught the pilot about its opponent (tests, DEV label).
+    public getPlayerModel(): PlayerModel {
+        return this.model;
+    }
+
+    public getArchetype(): Archetype {
+        return this.archetype;
+    }
+
+    // A scene's rubber band: scales the reaction and commit delays (1 = as drawn)
+    // when the win rate skews. Nothing else about the pilot moves.
+    public setReactionBias(bias: number): void {
+        this.reactionBias = Math.max(0.25, bias);
+    }
+
+    private reactionMs(): number {
+        return this.timing.reactionMs * this.reactionBias;
+    }
+
+    // A decision's own jitter: the interval times a draw within the archetype's
+    // band, so two shots from one pilot are never the same distance apart.
+    private jittered(ms: number): number {
+        return ms * this.rng.realInRange(1 - this.doctrine.shotJitter, 1 + this.doctrine.shotJitter);
     }
 
     // The state the controller is in, by name (tests and the DEV label).
@@ -328,16 +406,15 @@ export class AiUnitController {
 
     private updateDebugText(): void {
         if (!this.debugText) return;
-        const stateNames = ['PATROL', 'INVESTIGATE', 'ENGAGE', 'CRANK', 'SKATE', 'EVADE', 'HUNT', 'FORMATION', 'REACQ'];
+        const stateNames = ['PATROL', 'INVESTIGATE', 'ENGAGE', 'CRANK', 'SKATE', 'EVADE', 'HUNT', 'FORMATION', 'REACQ', 'AMBUSH'];
         const lock = this.sttLockAcquiredAt !== null
             ? `L:${Math.floor((this.scene.time.now - this.sttLockAcquiredAt) / 1000)}s`
             : 'L:--';
         const w220 = this.radar?.getWeaponLoad('VIM-220') ?? 0;
         const w177 = this.radar?.getWeaponLoad('VIM-177') ?? 0;
         const activity = this.activity === 'inactive' ? ' STATIC' : '';
-        const jev = this.tactician ? `\n${this.tactician.getDebugLabel()}` : '';
         this.debugText.setText(
-            `AI ${this.ship.id} ${this.personality[0].toUpperCase()}${activity} [${stateNames[this.state]}] ${lock} D:${this.ship.getRemainingDecoys()} M:${w220}/${w177}${jev}`,
+            `AI ${this.ship.id} ${this.archetype[0].toUpperCase()}${activity} [${stateNames[this.state]}] ${lock} D:${this.ship.getRemainingDecoys()} M:${w220}/${w177}`,
         );
         this.debugText.setPosition(this.ship.x, this.ship.y - 24);
     }
@@ -375,7 +452,20 @@ export class AiUnitController {
         // Are we being locked by an enemy fire-control radar? (from our RWR)
         this.sttTracked = radar?.rwrReceiver.getPrimaryRwrContact()?.isLocked ?? false;
         const platform = radar?.rwrReceiver.getPlatformContact();
-        if (platform) this.hearEmitter(platform.bearingDeg);
+        if (platform && this.worthHunting(platform)) this.hearEmitter(platform);
+        // The reaction latency runs from the moment the warning first sounded.
+        if (!this.sttTracked) this.lockHeardAt = null;
+        else if (this.lockHeardAt === null) this.lockHeardAt = now;
+        this.senseOpponent(now, preferredTrack);
+        this.cm.defendAgainstSeeker(
+            now, this.state === AIState.EVADE,
+            radar?.rwrReceiver.getRwrSignals().some(c => c.missile !== undefined && !c.isLocked) ?? false,
+        );
+        // Thermal discipline against a weapon that arrives unannounced (A.2/D.1).
+        if (this.model.expectsSilentShot() && this.state !== AIState.EVADE) this.runCold();
+        this.irMode = this.interceptor.active();
+        if (this.irMode) this.interceptor.keepSilent();
+        this.notchHeading = this.searchedNotch(now);
 
         this.updateSttLockTracking(sttTrack?.id ?? null);
         this.updateState(preferredTrack, weapon, engagementTrack);
@@ -390,7 +480,10 @@ export class AiUnitController {
             case AIState.PATROL: this.executePatrol(); break;
             case AIState.FORMATION: this.executeFormation(); break;
             case AIState.REACQUIRE: this.executeReacquire(); break;
+            case AIState.AMBUSH: this.executeAmbush(preferredTrack); break;
         }
+        // Damage sets the pace whatever the state asks for, the hauler's included.
+        if (this.ship.isCrippled()) this.limp();
         // Whatever the state, a wingman too close to its lead breaks away from
         // it (Flight.guidance): EVADE or the border turn must not fly it into
         // the lead either.
@@ -477,28 +570,20 @@ export class AiUnitController {
         return (this.radar?.getWeaponLoad('VIM-220') ?? 0) > 0 ? 'VIM-220' : 'VIM-177';
     }
 
-    // Pick the next state. With a tactician attached, its answer wins whenever
-    // it has a usable one; the scripted doctrine covers every other frame.
+    // Pick the next state: what the doctrine says, unless the hull is out of the fight.
     private updateState(
         track: Track | undefined,
         weapon: 'VIM-220' | 'VIM-177',
         engagementTrack: Track | null,
     ): void {
+        // A crippled warship is out of the fight: it defends against a lock and
+        // otherwise breaks contact.
+        if (this.ship.isCrippled() && this.ship.shipType !== 'cargo') {
+            this.enter(this.sttTracked ? AIState.EVADE : AIState.SKATE);
+            return;
+        }
         const readyToEngage = this.isReadyToEngage(weapon, engagementTrack);
-        const legal = this.legalStates(track, readyToEngage, engagementTrack);
-        const tactician = this.consulted();
-        const picture = tactician ? this.buildPicture(track, weapon, readyToEngage) : null;
-        this.lastPicture = picture;
-        const legalTactics = this.flightRole === 'lead' && this.flight?.leadAlive()
-            ? this.flight.legalTactics(this.scene.time.now) : [];
-        const advice = picture ? tactician?.advise(picture, legal, legalTactics) ?? null : null;
-        // Whatever the tactician says, it cannot talk the ship into a state the
-        // situation does not allow — that check is the controller's, not its.
-        const advised = advice !== null && legal.includes(advice) ? advice : null;
-
-        const next = advised !== null
-            ? AIState[advised]
-            : this.scriptedState(track, readyToEngage, engagementTrack);
+        const next = this.scriptedState(track, readyToEngage, engagementTrack);
         if (next !== null) this.enter(next);
     }
 
@@ -528,8 +613,13 @@ export class AiUnitController {
 
     // Is the track inside the share of the weapon's reach worth firing at?
     private inReach(weapon: 'VIM-220' | 'VIM-177', track: Track): boolean {
+        return track.dist <= this.reachPx(weapon);
+    }
+
+    // How far out this pilot will shoot the weapon (px).
+    private reachPx(weapon: 'VIM-220' | 'VIM-177'): number {
         const reach = this.radar?.getMissileRange(weapon) ?? 0;
-        return track.dist <= reach * FIRE_RANGE_FRACTION;
+        return reach * FIRE_RANGE_FRACTION * this.level.commitRangeFraction * this.model.commitRangeFactor();
     }
 
     // A shot at `track` is clear of the flight mate (Flight.clearToFire). Outside
@@ -547,8 +637,17 @@ export class AiUnitController {
     ): AIState | null {
         const now = this.scene.time.now;
 
-        // Highest priority: an enemy has a fire-control lock on us → defend.
-        if (this.sttTracked) return AIState.EVADE;
+        // Highest priority: an enemy has a fire-control lock on us → defend,
+        // once the pilot has taken in the warning (reaction latency: a pilot
+        // already defending does not wait again when the lock flickers).
+        if (this.sttTracked && (this.state === AIState.EVADE
+            || now - (this.lockHeardAt ?? now) >= this.reactionMs())) return AIState.EVADE;
+
+        // The plan has been called off: the lead turns away and the wing leaves
+        // with it.
+        if (this.orders.leave && this.ship.shipType !== 'cargo') {
+            return this.flightRole === 'wing' ? AIState.FORMATION : AIState.SKATE;
+        }
 
         // A wingman with nothing sorted to it stays on its lead - unless it is
         // still working through a shot it took (crank, skate), which runs to
@@ -571,6 +670,14 @@ export class AiUnitController {
             return AIState.SKATE;
         }
 
+        // An ambush runs its course (wait, pop, wait...) unless the pop gives
+        // a firing solution: then the shot is taken.
+        if (this.state === AIState.AMBUSH && this.ambushRunning()) {
+            return readyToEngage ? AIState.ENGAGE : null;
+        }
+
+        // The silent interceptor works whatever its head holds: bearings, no track.
+        if (this.irMode && this.interceptor.holding()) return AIState.INVESTIGATE;
         if (readyToEngage) return AIState.ENGAGE;
         // A hunt is only broken off for a real track: one confirmed by a second
         // paint (age ≥ INVESTIGATE_STT_MIN_AGE). A single return may be a
@@ -579,12 +686,105 @@ export class AiUnitController {
         // sweeping down that bearing, so a real target ahead is painted again
         // within a scan or two and matures on its own.
         const confirmed = track !== undefined && track.age >= INVESTIGATE_STT_MIN_AGE;
+        // A stalker with a range and cover at hand does not walk in radiating: it
+        // remembers the track, goes dark and lets it come.
+        if (track && confirmed && this.stalks(track) && this.pickLair(track.pos)) {
+            this.setDatum(track);
+            return AIState.AMBUSH;
+        }
         if (track && (confirmed || !this.canHunt())) return AIState.INVESTIGATE;
         // A contact of our own, lost a moment ago, is a better lead than a
         // heard bearing: it had a range.
         if (!track && this.canReacquire()) return AIState.REACQUIRE;
-        if (this.canHunt()) return AIState.HUNT;
+        if (this.canHunt()) {
+            const heard = this.heardEmitter;
+            return heard && this.canAmbush() && this.pickLair({ bearingDeg: heard.bearingDeg }) ? AIState.AMBUSH : AIState.HUNT;
+        }
         return AIState.PATROL;
+    }
+
+    // A stalker alone, with a fire-and-forget round on the rail, and not already
+    // held in somebody's track-while-scan (there is nothing left to hide then).
+    // It also needs ground to wait on (pickLair): dark in the open it is a hull
+    // in somebody's beam that has given up its own radar. A flight has its own
+    // tactics and does not ambush; a raider with a route has somewhere to be.
+    private canAmbush(): boolean {
+        return this.doctrine.ambushes
+            && this.ship.shipType !== 'cargo'
+            && this.free()
+            && !this.irMode && !this.sttTracked && !this.trackedNow()
+            && (this.radar?.getWeaponLoad('VIM-220') ?? 0) > 0
+            && !this.ambush.coolingDown(this.scene.time.now);
+    }
+
+    // A narrowed scan on us, heard a moment ago.
+    private trackedNow(): boolean {
+        const heard = this.heardEmitter;
+        return heard !== null && heard.tracked && this.scene.time.now - heard.heardAt < SHOT_ORIGIN_MEMORY_MS;
+    }
+
+    // Outside reach, and an ambush is possible: the track is let come.
+    private stalks(track: Track): boolean {
+        return this.doctrine.trackWork === 'stalk' && this.canAmbush() && !this.inReach('VIM-220', track);
+    }
+
+    // Choose the ground to wait on, out of sight of the threat; false in the open.
+    private pickLair(threat: CoverThreat): boolean {
+        const now = this.scene.time.now;
+        const plan = this.cover.lair(threat, now);
+        if (!plan) return false;
+        const flightMs = plan.arrivalFrames * 1000 / 60;
+        this.lair = { plan, until: now + flightMs + LAIR_WAIT_MS, arrived: plan.inCover, looks: 0 };
+        return true;
+    }
+
+    private setDatum(track: Track): void {
+        // Track speed is px per radar update, one sweep leg of the mode it is in.
+        const mode = this.radar?.getMode() === 'tws' ? 'tws' : 'rws';
+        const sweepMs = ANTENNA_AZIMUTH_DEG_BY_MODE[mode] / ANTENNA_SWEEP_STEP_DEG * 1000 / 60;
+        this.datum = {
+            pos: { x: track.pos.x, y: track.pos.y }, dirDeg: track.dir,
+            speed: track.speed / sweepMs, at: this.scene.time.now,
+        };
+        this.lastTargetPos = { ...this.datum.pos };
+    }
+
+    // The remembered track carried forward on its course, while it is fresh and
+    // not yet flown up to.
+    private liveDatum(): { x: number; y: number } | null {
+        if (!this.datum) return null;
+        const dt = this.scene.time.now - this.datum.at;
+        const rad = Phaser.Math.DegToRad(this.datum.dirDeg);
+        const pos = {
+            x: this.datum.pos.x + Math.cos(rad) * this.datum.speed * dt,
+            y: this.datum.pos.y + Math.sin(rad) * this.datum.speed * dt,
+        };
+        if (dt > STALK_MEMORY_MS || this.isNearPosition(pos, STALK_ARRIVAL_PX)) {
+            this.datum = null;
+            return null;
+        }
+        return pos;
+    }
+
+    // Free to choose its own plan: a lone ship that can move, with no route to
+    // fly. A flight's plan is the Flight's, and a raid does not stop to listen.
+    private free(): boolean {
+        return this.flight === null && this.activity === 'active' && this.routeLoops;
+    }
+
+    // A fixed early-warning dish shoots at nobody and cannot be killed. Only the
+    // hunter goes to it, for the fighters it is talking to.
+    private worthHunting(contact: RwrContact): boolean {
+        return contact.kind !== 'surveillance' || contact.isLocked || this.doctrine.rwrResponse === 'chase';
+    }
+
+    // The ambush goes on while its looks and its patience last and nobody has
+    // found it. Ended, it fights on in the open for a while.
+    private ambushRunning(): boolean {
+        const now = this.scene.time.now;
+        if (this.lair && now < this.lair.until && this.ambush.hasLooks() && this.canAmbush()) return true;
+        this.ambush.giveUp(now);
+        return false;
     }
 
     // Remember where our own radar holds the contact we work. A cue off the
@@ -631,7 +831,9 @@ export class AiUnitController {
     // radar or the world edge, whichever is nearer — nothing beyond either
     // could have been heard. Every new hearing redraws it from where we are now,
     // so a moving emitter keeps pulling the line after it.
-    private hearEmitter(bearingDeg: number): void {
+    private hearEmitter(contact: RwrContact): void {
+        const { bearingDeg } = contact;
+        const now = this.scene.time.now;
         const from = { x: this.ship.x, y: this.ship.y };
         const rad = Phaser.Math.DegToRad(bearingDeg);
         const dx = Math.cos(rad);
@@ -640,8 +842,21 @@ export class AiUnitController {
         // Distance along the bearing to the world edge (slab method, one exit).
         const toEdgeX = dx > 0 ? (width - from.x) / dx : dx < 0 ? -from.x / dx : Infinity;
         const toEdgeY = dy > 0 ? (height - from.y) / dy : dy < 0 ? -from.y / dy : Infinity;
-        const lengthPx = Math.max(0, Math.min(rwrHorizonPx(RADAR_DEFAULT_RANGE_PX), toEdgeX, toEdgeY));
-        this.heardEmitter = { bearingDeg, heardAt: this.scene.time.now, from, lengthPx };
+        // A cruiser that has crossed the bearing knows roughly how far down it.
+        this.locator.observe(contact.key, from, bearingDeg, now);
+        const fixPx = this.fixRangePx();
+        const lengthPx = Math.max(0, Math.min(
+            rwrHorizonPx(RADAR_DEFAULT_RANGE_PX), toEdgeX, toEdgeY, fixPx === null ? Infinity : fixPx * FIX_SEARCH_MARGIN));
+        const tracked = contact.revisitMs !== undefined && contact.revisitMs <= RWR_TWS_REVISIT_MS;
+        this.heardEmitter = { bearingDeg, heardAt: now, from, lengthPx, kind: contact.kind, tracked };
+    }
+
+    // Range (px) to where the heard bearings cross, or null with no fix. Only the
+    // pilot who flies a baseline for it uses one.
+    private fixRangePx(): number | null {
+        if (this.doctrine.rwrResponse !== 'cross') return null;
+        const fix = this.locator.fix(rwrHorizonPx(RADAR_DEFAULT_RANGE_PX), this.scene.time.now);
+        return fix ? Phaser.Math.Distance.BetweenPoints(this.ship, fix.pos) : null;
     }
 
     // How far down the heard line we have come: our position projected onto it.
@@ -652,92 +867,80 @@ export class AiUnitController {
         return (this.ship.x - from.x) * Math.cos(rad) + (this.ship.y - from.y) * Math.sin(rad);
     }
 
-    // ── Tactician interface ────────────────────────────────────────────────
+    // ── Opponent model (A.2) ───────────────────────────────────────────────
 
-    // The states that make physical sense right now — the only ones a
-    // tactician is offered. Code rules on what is possible; the tactician
-    // only judges what is wise among those.
-    private legalStates(
-        track: Track | undefined,
-        readyToEngage: boolean,
-        engagementTrack: Track | null,
-    ): TacticalStateName[] {
-        const rwr = this.radar?.rwrReceiver;
-        const legal: TacticalStateName[] = ['PATROL'];
-        if (track) legal.push('INVESTIGATE');
-        if (this.canHunt()) legal.push('HUNT');
-        if (!track && this.canReacquire()) legal.push('REACQUIRE');
-        if (readyToEngage && this.missilesLeft() > 0) legal.push('ENGAGE');
-        // Cranking supports a shot already in the air, so it needs one.
-        if (engagementTrack && this.scene.time.now < this.crankUntil) legal.push('CRANK');
-        if (this.lastTargetPos) legal.push('SKATE');
-        if (rwr && rwr.getRwrSignals().length > 0) legal.push('EVADE');
-        return legal;
-    }
-
-    private buildPicture(
-        track: Track | undefined,
-        weapon: 'VIM-220' | 'VIM-177',
-        readyToEngage: boolean,
-    ): TacticalPicture {
-        const radar = this.radar;
-        const rwr = radar?.rwrReceiver.getPrimaryRwrContact();
-        const weaponRange = radar?.getMissileRange(weapon) ?? 0;
-        const offNoseDeg = track
-            ? Math.abs(Phaser.Math.Angle.WrapDegrees(this.bearingTo(track.pos) - this.ship.angle))
-            : 0;
-        const margin = world.BORDER_MARGIN;
-        const { x, y } = this.ship;
-
-        return {
-            currentState: AIState[this.state] as TacticalStateName,
-            personality: this.personality,
-            radarMode: radar?.getMode() ?? 'none',
-            contact: !track ? 'none' : track.age >= INVESTIGATE_STT_MIN_AGE ? 'mature track' : 'new track',
-            contactRange: !track ? 'no contact'
-                : track.dist <= weaponRange ? 'inside missile range' : 'outside missile range',
-            contactBearing: !track ? 'no contact'
-                : offNoseDeg <= 30 ? 'on the nose' : offNoseDeg <= 100 ? 'off the nose' : 'behind us',
-            contactIff: !track ? 'no contact'
-                : iffStateOf(track) === 'friendly' ? 'friendly IFF reply'
-                : iffStateOf(track) === 'unknown' ? 'no IFF reply' : 'not interrogated',
-            firingSolution: readyToEngage,
-            selectedWeapon: this.missilesLeft() === 0 ? 'none left'
-                : weapon === 'VIM-220' ? 'VIM-220 fire-and-forget' : 'VIM-177 semi-active, needs our lock held',
-            missilesLeft: this.missilesLeft(),
-            // The crank window opens on a shot; it is the AI's own estimate of
-            // how long a missile it fired needs supporting.
-            ourMissileInFlight: this.scene.time.now < this.crankUntil,
-            // The skate runs on the personality's clock (skateDurationMs); Jev
-            // is no clock, so it is told where in the run we are.
-            skate: this.state !== AIState.SKATE ? 'not skating'
-                : this.scene.time.now < this.skateUntil ? 'still opening range' : 'range opened',
-            rwr: !rwr ? 'silent' : rwr.isLocked ? 'locked by enemy fire-control radar' : 'searched by enemy radar',
-            emitterHeard: !this.heardEmitter ? 'never'
-                : this.scene.time.now - this.heardEmitter.heardAt < HUNT_RECENT_MS ? 'heard just now' : 'heard a while ago',
-            // A missile seeker reports on its own prefixed key: hearing one is
-            // the RWR telling us a weapon has gone active against us.
-            missileInbound: radar?.rwrReceiver.getRwrSources().some(k => k.startsWith(RWR_SEEKER_KEY_PREFIX)) ?? false,
-            chaffLeft: this.ship.getRemainingDecoys(),
-            jammerReady: radar?.isJammerReady() ?? false,
-            nearWorldEdge: x < margin || y < margin || x > this.worldSize().width - margin || y > this.worldSize().height - margin,
-            ...this.flightPicture(),
-        };
-    }
-
-    // The flight part of the picture. Only a lead has one: its wingman's status
-    // comes off the link, never from the wingman itself.
-    private flightPicture(): Pick<TacticalPicture, 'wingman' | 'wingmanMissiles' | 'flightTactic' | 'groupsOnLink'> {
-        if (!this.flight || this.flightRole !== 'lead') {
-            return { wingman: 'no wingman', wingmanMissiles: 0, flightTactic: 'no flight', groupsOnLink: 'none' };
+    // Feed PlayerModel from what the RWR and the tracks hand us, nothing else:
+    // the weapon's signature, whether a lock was heard first, a jamming strobe,
+    // and the aspect the contact's track shows it approaching at.
+    private senseOpponent(now: number, track: Track | undefined): void {
+        const signals = this.radar?.rwrReceiver.getRwrSignals() ?? [];
+        this.model.tick(now);
+        if (this.sttTracked) this.lastLockSeenAt = now;
+        const seeker = signals.some(c => c.missile !== undefined && c.missile !== '7');
+        const sarh = signals.some(c => c.missile === '7');
+        const jam = signals.some(c => c.isJammer);
+        const emitterRecent = this.heardEmitter !== null && now - this.heardEmitter.heardAt < SHOT_ORIGIN_MEMORY_MS;
+        if (seeker && !this.modelSeekerSeen) {
+            // A seeker with no emitter heard before it came off nothing we heard.
+            this.model.observeWeaponHeard(emitterRecent ? 'ARH' : 'none', now);
+            this.model.observeShot(now - this.lastLockSeenAt < SHOT_ORIGIN_MEMORY_MS ? 'lock' : 'search', now);
         }
-        const briefing = this.flight.briefing(this.scene.time.now);
-        return {
-            wingman: briefing.wingman,
-            wingmanMissiles: briefing.wingmanMissiles,
-            flightTactic: briefing.flightTactic,
-            groupsOnLink: briefing.groupsOnLink,
-        };
+        if (sarh && !this.modelSarhSeen) {
+            this.model.observeWeaponHeard('SARH', now);
+            this.model.observeShot('lock', now);
+        }
+        if (jam && !this.modelJamSeen) this.model.observeJamming(now);
+        if (seeker && this.state === AIState.EVADE) this.evadeSawSeeker = true;
+        this.modelSeekerSeen = seeker;
+        this.modelSarhSeen = sarh;
+        this.modelJamSeen = jam;
+        // Clouds our own beam lit that neither we nor a flight mate laid.
+        for (const cloud of this.radar?.getChaffSightings() ?? []) {
+            if (cloud.firstSeen <= this.chaffCountedTo) continue;
+            const near = (p: { x: number; y: number }): boolean =>
+                Phaser.Math.Distance.BetweenPoints(p, cloud) < OWN_CLOUD_PX;
+            const ours = this.cm.recentClouds(now).some(near)
+                || (this.flight?.members().some(m => m !== this.ship && m.active && near(m)) ?? false);
+            if (!ours) this.model.observeChaffCloud(now);
+        }
+        this.chaffCountedTo = now;
+        if (!track) this.silentCloserSince = null;
+        if (track && track.speed > 0 && track.age >= INVESTIGATE_STT_MIN_AGE && now - this.lastAspectAt >= ASPECT_SAMPLE_MS) {
+            this.lastAspectAt = now;
+            const toUs = Phaser.Math.RadToDeg(Math.atan2(this.ship.y - track.pos.y, this.ship.x - track.pos.x));
+            // Nose on us, under way, and nothing on the RWR: a ship that closes
+            // with its transmitter off is hunting on a passive head.
+            const toUsDeg = Phaser.Math.Angle.WrapDegrees(track.dir - toUs);
+            const silent = !emitterRecent && Math.abs(toUsDeg) <= SILENT_CLOSER_ASPECT_DEG;
+            if (!silent) this.silentCloserSince = null;
+            else if (this.silentCloserSince === null) this.silentCloserSince = now;
+            else if (now - this.silentCloserSince >= SILENT_CLOSER_MS) this.model.observeSilentCloser(now);
+            this.model.observeApproachAspect(Phaser.Math.Angle.WrapDegrees(track.dir - toUs), now);
+        }
+    }
+
+    // B.3: a defensive pilot searched (green RWR, not locked) - on patrol, hunting
+    // the emitter it heard or closing on a contact - flies the
+    // beam, but only in clutter, where the search modes' Doppler notch takes a
+    // hull flying across the beam down with the clutter. Null otherwise.
+    private searchedNotch(now: number): number | null {
+        if (this.personality !== 'defensive' || this.ship.shipType === 'cargo') return null;
+        const searching = this.state === AIState.PATROL || this.state === AIState.INVESTIGATE || this.state === AIState.HUNT;
+        if (!searching) return null;
+        const threat = this.threat();
+        if (threat.kind !== 'search') return null;
+        return this.cover.notch({ bearingDeg: threat.bearingDeg }, this.cm.recentClouds(now), now)?.headingDeg ?? null;
+    }
+
+    // B.2: after a shot or when searched from across a gas band, the way out is
+    // the far side of it. True while this frame was spent flying there.
+    private reemerge(): boolean {
+        if (this.irMode || this.missilesLeft() === 0 || this.threat().kind === 'lock') return false;
+        const point = this.cover.reemergePoint(this.scene.time.now);
+        if (!point) return false;
+        if (this.radar?.getMode() !== 'rws') this.radar?.enterRws();
+        this.turnToward(point);
+        return true;
     }
 
     // What this ship tells the flight about itself on the link, every frame: the
@@ -750,7 +953,8 @@ export class AiUnitController {
     }
 
     private missilesLeft(): number {
-        return (this.radar?.getWeaponLoad('VIM-220') ?? 0) + (this.radar?.getWeaponLoad('VIM-177') ?? 0);
+        return (this.radar?.getWeaponLoad('VIM-220') ?? 0) + (this.radar?.getWeaponLoad('VIM-177') ?? 0)
+            + (this.radar?.getWeaponLoad('VIM-90') ?? 0);
     }
 
     // Transition with logging + entry side effects.
@@ -766,16 +970,32 @@ export class AiUnitController {
         // a contact keeps radiating: the enemy already knows we are there,
         // and going quiet would only throw away the picture.
         if (state === AIState.HUNT) {
+            this.crossSide = null;
             this.huntStartedAt = this.state === AIState.PATROL
                 ? this.scene.time.now
-                : this.scene.time.now - HUNT_PASSIVE_MS;
+                : this.scene.time.now - this.timing.huntPassiveMs;
         }
         if (state === AIState.EVADE) {
             this.evadeSide = Phaser.Math.Between(0, 1) === 0 ? 1 : -1;
+            // A pilot that has seen its own break go the same way twice without
+            // a clean win takes the other (PlayerModel).
+            this.evadeSide = this.model.preferredEvadeSide() ?? this.evadeSide;
+            this.model.observeEvade(this.evadeSide === 1 ? 1 : -1, this.scene.time.now);
+            this.beginEvade();
         }
+        // An evade that ended after a seeker was heard and went away defeated that
+        // missile; one that ended with no missile ever heard proved nothing, and
+        // stays open (PlayerModel counts it as no clean win).
+        if (this.state === AIState.EVADE && state !== AIState.EVADE && this.evadeSawSeeker) {
+            this.model.closeEvade('defeated', this.scene.time.now);
+        }
+        if (state === AIState.EVADE) this.evadeSawSeeker = false;
+        if (state === AIState.AMBUSH) {
+            this.ambush.begin(this.scene.time.now);
+        }
+        if (state === AIState.ENGAGE) this.engageSince = this.scene.time.now;
         // The crank side turns the nose toward open space (world centre), off
-        // the last target position — for a shot (executeEngage) that is the
-        // track just fired on, for a tactician's choice its last contact.
+        // the last target position: the track just fired on (executeEngage).
         if (state === AIState.CRANK && this.lastTargetPos) {
             this.crankSide = this.crankSideFor(this.lastTargetPos);
         }
@@ -783,7 +1003,7 @@ export class AiUnitController {
     }
 
     private skateDurationMs(): number {
-        return this.personality === 'aggressive' ? SKATE_MS_AGGRESSIVE : SKATE_MS_DEFENSIVE;
+        return this.timing.skateMs;
     }
 
     private updateSttLockTracking(sttTargetId: number | null): void {
@@ -801,7 +1021,11 @@ export class AiUnitController {
     // ── State behaviours ───────────────────────────────────────────────────
 
     private executePatrol(): void {
-        if (this.radar?.getMode() !== 'rws') this.radar?.enterRws();
+        // The silent interceptor searches with its heat head, transmitter dark.
+        if (this.irMode) this.interceptor.keepSilent();
+        else if (this.listensOnPatrol()) this.ambush.patrolListening(this.scene.time.now);
+        else if (this.radar?.getMode() !== 'rws') this.radar?.enterRws();
+        if (this.reemerge()) return;
 
         if (this.ship.shipType === 'cargo') {
             this.followCargoRoute();
@@ -817,6 +1041,14 @@ export class AiUnitController {
         }
 
         this.followPatrolLadder();
+    }
+
+    // A stalker that can ambush searches silent: the transmitter is dark except
+    // for a two-sweep look every STALKER_PATROL_LISTEN_MS, so between looks its
+    // own RWR is the sensor and it gives the target nothing to hear.
+    private listensOnPatrol(): boolean {
+        return this.doctrine.ambushes && this.ship.shipType !== 'cargo' && this.flight === null
+            && (this.radar?.getWeaponLoad('VIM-220') ?? 0) > 0;
     }
 
     // Hold station on the flight lead. By default the wing keeps a search radar
@@ -855,17 +1087,110 @@ export class AiUnitController {
     // would search a strip beside the one the emitter is on.
     private executeHunt(): void {
         if (!this.heardEmitter) return;
-        const passive = this.personality === 'defensive'
-            && this.scene.time.now - this.huntStartedAt < HUNT_PASSIVE_MS;
-        if (passive) {
+        if (this.reemerge()) return;
+        const { kind, tracked, heardAt, bearingDeg } = this.heardEmitter;
+        const fixPx = this.fixRangePx();
+        const phase = this.irMode ? 'hunt' : this.bearingHunt.phase(
+            this.scene.time.now, { kind, tracked, heardAt, hasFix: fixPx !== null, free: this.free() },
+        );
+        if (phase !== 'hunt') {
+            const mode = phase === 'look' ? 'rws' : 'emcon';
+            if (this.radar?.getMode() !== mode) {
+                if (mode === 'rws') this.radar?.enterRws(); else this.radar?.enterEmcon();
+            }
+            if (phase === 'cross') {
+                // Across the bearing, to the side with room for the baseline.
+                // One side for the whole leg: turning back would fold the baseline up.
+                this.crossSide ??= this.sideTowardCenter(this.pointDown(bearingDeg, JAM_AIM_RANGE_PX));
+                this.turnTowardAngle(bearingDeg + this.crossSide * CROSS_OFFSET_DEG);
+                return;
+            }
+            // Nose on the line, so the look and the shot start from here; still,
+            // so the range stays what it was when the radar was first heard.
+            // (Beaming in clutter instead, it keeps its way on: B.3.)
+            if (this.notchHeading === null) this.speedFactor = 0;
+            this.turnTowardAngle(bearingDeg);
+            return;
+        }
+        // A scan narrowed onto us is the only warning a TWS shot gives: the pilot
+        // who jams on the approach rewrites that picture now, down the bearing.
+        if (tracked) this.cm.tryJam(this.pointDown(bearingDeg, JAM_AIM_RANGE_PX));
+        // With a range, the approach stays dark until it is inside our own ring.
+        if (!tracked && kind !== 'transport' && fixPx !== null && fixPx > RADAR_DEFAULT_RANGE_PX) {
             if (this.radar?.getMode() !== 'emcon') this.radar?.enterEmcon();
+            this.steerDownHeardLine();
+            return;
+        }
+        const passive = this.personality === 'defensive' && !tracked
+            && this.scene.time.now - this.huntStartedAt < this.timing.huntPassiveMs;
+        if (this.irMode) {
+            this.interceptor.keepSilent();
+        } else if (passive) {
+            if (this.radar?.getMode() !== 'emcon') this.radar?.enterEmcon();
+            this.runCold();
         } else if (this.radar?.getMode() !== 'rws') {
             this.radar?.enterRws();
         }
+        this.steerDownHeardLine();
+    }
+
+    // Steer onto the heard line (a point HUNT_LOOKAHEAD_PX ahead on it).
+    private steerDownHeardLine(): void {
+        if (!this.heardEmitter) return;
         const { from, bearingDeg, lengthPx } = this.heardEmitter;
         const ahead = Math.min(Math.max(this.alongHeardLine(), 0) + HUNT_LOOKAHEAD_PX, lengthPx);
         const rad = Phaser.Math.DegToRad(bearingDeg);
         this.turnToward({ x: from.x + Math.cos(rad) * ahead, y: from.y + Math.sin(rad) * ahead });
+    }
+
+    // Throttle back to the archetype's cold setting. The plume's heat scales
+    // with throttle (Ship.irIntensityToward), so a ship that is hiding from
+    // radar by keeping its transmitter off hides from a passive heat sensor
+    // too. Only ever used when the ship is silent and free to choose its speed:
+    // a wingman holding station keeps the flight's throttle.
+    private runCold(): void {
+        // A flight member's throttle is the flight's: a silent wing that cut
+        // its speed would fall off the station it is closing on with the lead.
+        if (this.flight?.leadAlive()) return;
+        this.speedFactor = Math.min(this.speedFactor, this.doctrine.coldThrottle);
+    }
+
+    // The ambush. First to the ground: transmitter dark, at full cruise, because
+    // the way there is the part with nothing to hide behind. Then it lies still,
+    // nose on where the target is thought to be, throttle off, and waits.
+    //
+    // The rock's shadow cuts both ways: a look from inside it paints the rock. So
+    // it looks when the line opens, which it reads off its chart - the rock no
+    // longer stands on the bearing it hears (or the plot it remembers) - and that
+    // is also when the target's sweep can first find it. If a look yields a mature
+    // track inside the weapon's reach, scriptedState hands over to ENGAGE and the
+    // round goes with no lock warning ever sounding on the target.
+    private executeAmbush(track: Track | undefined): void {
+        if (!this.lair) return;
+        const now = this.scene.time.now;
+        if (track && track.age >= INVESTIGATE_STT_MIN_AGE) this.setDatum(track);
+        const { plan } = this.lair;
+        if (!this.lair.arrived) {
+            if (this.isNearPosition(plan.waypoint, LAIR_ARRIVAL_PX)) {
+                this.lair.arrived = true;
+            } else {
+                this.ambush.waitDark();
+                this.turnToward(plan.waypoint);
+                return;
+            }
+        }
+        this.speedFactor = 0;
+        const plot = this.liveDatum();
+        if (this.heardEmitter) this.turnTowardAngle(plot ? this.bearingTo(plot) : this.heardEmitter.bearingDeg);
+        else if (plot) this.turnToward(plot);
+
+        const threat = plot ?? (this.heardEmitter ? { bearingDeg: this.heardEmitter.bearingDeg } : null);
+        const open = threat !== null && !this.cover.shadowed(threat, now);
+        if (!open && !this.ambush.looking()) { this.ambush.waitDark(); return; }
+        const looking = this.ambush.looking();
+        // The first look is instant: waiting counts from the last one.
+        this.ambush.step(now, this.lair.looks === 0 ? 0 : this.timing.relookMs);
+        if (!looking && this.ambush.looking()) this.lair.looks++;
     }
 
     // Turn back in towards where our own radar last held the contact, in wide
@@ -875,6 +1200,7 @@ export class AiUnitController {
     private executeReacquire(): void {
         const memory = this.lastOwnContact;
         if (!memory) return;
+        if (this.reemerge()) return;
         if (this.radar?.getMode() !== 'rws') this.radar?.enterRws();
         if (this.isNearPosition(memory.pos, REACQUIRE_ARRIVAL_PX)) {
             this.lastOwnContact = null;
@@ -884,11 +1210,32 @@ export class AiUnitController {
         this.turnToward(memory.pos);
     }
 
+    // D.2: the silent variant of the approach. The nose goes on the head's
+    // bearing (which also keeps the heat inside the seeker's gimbal), the head
+    // locks what is near the nose, and the VIM-90 leaves when the gate opens.
+    // The transmitter stays off throughout.
+    private executeIrInvestigate(): void {
+        const bearing = this.interceptor.bearingToFly(this.ship.angle);
+        if (bearing === null) return;
+        this.lastTargetPos = this.pointDown(bearing, JAM_AIM_RANGE_PX);
+        this.turnTowardAngle(bearing);
+        if (this.orders.mayShoot && this.scene.time.now >= this.nextShotAt && this.interceptor.tryShoot(this.ship.angle)) {
+            this.nextShotAt = this.scene.time.now + this.jittered(this.timing.cooldownMs);
+            this.enter(AIState.SKATE);
+        }
+    }
+
     private executeInvestigate(track: Track | undefined, weapon: 'VIM-220' | 'VIM-177'): void {
+        if (this.irMode && this.interceptor.holding()) { this.executeIrInvestigate(); return; }
         if (!track) return;
+        // B.2: searched from across a gas band, come in through it (silent while
+        // inside) and out the far side for the shot.
+        if (this.hideInGas()) return;
         this.lastTargetPos = { x: track.pos.x, y: track.pos.y };
-        this.closeOn(track.pos);
-        this.tryJam(track.pos);
+        this.closeOn(track.pos, track, weapon);
+        this.cm.tryJam(track.pos);
+        // A silent approach is a cold one (see runCold).
+        if (this.radar?.getMode() === 'emcon') this.runCold();
 
         // A lead cued by the wing's track radiates to find the target itself.
         if (this.contactCueOnly) {
@@ -941,24 +1288,35 @@ export class AiUnitController {
     private executeEngage(weapon: 'VIM-220' | 'VIM-177', track: Track | null): void {
         if (!track) return;
         this.lastTargetPos = { x: track.pos.x, y: track.pos.y };
-        this.closeOn(track.pos);
+        this.closeOn(track.pos, track, weapon);
 
-        this.tryJam(track.pos);
+        this.cm.tryJam(track.pos);
 
         // The 177 shot is gated on holding the lock; the 220 track matured
-        // during INVESTIGATE and can be fired as soon as the launcher is ready.
+        // during INVESTIGATE and is fired once the pilot's commit delay has run
+        // (a hunter's is nil, a grinder waits to be sure).
         const now = this.scene.time.now;
         const lockHeld = this.sttLockAcquiredAt !== null ? now - this.sttLockAcquiredAt : 0;
-        const gateOpen = weapon === 'VIM-220' || lockHeld >= STT_LOCK_DELAY_MS;
-
+        // A pilot who has watched the opponent shoot from search tracks trusts
+        // a TWS firing solution in half the time (PlayerModel).
+        const commit = this.timing.commitMs * this.reactionBias * (this.model.trustTwsShotEarly() ? 0.5 : 1);
+        const gateOpen = weapon === 'VIM-220' ? now - this.engageSince >= commit : lockHeld >= this.timing.lockDelayMs;
         if (gateOpen && now >= this.nextShotAt && this.tryShoot(weapon, track)) {
-            this.nextShotAt = now + FIRE_COOLDOWN_MS;
-            this.tryDeployDecoy();
+            this.nextShotAt = now + this.jittered(this.timing.cooldownMs);
+            this.cm.dropChaff('elective');
 
+            // The ambusher's gadget goes down the moment the round is away: a
+            // fire-and-forget 220 needs no support, and a transmitter left up
+            // to crank is the one thing that would give the shooter away.
+            if (this.doctrine.ambushes && weapon === 'VIM-220') {
+                this.crankUntil = 0;
+                this.enter(AIState.SKATE);
+                return;
+            }
             // Enter the crank through enter() so its entry side-effects can't
             // be skipped: it picks the crank side off lastTargetPos (set above
             // from this track), turning the nose toward open space.
-            this.crankUntil = now + CRANK_DURATION_MS;
+            this.crankUntil = now + this.timing.crankMs;
             this.enter(AIState.CRANK);
         }
     }
@@ -968,22 +1326,38 @@ export class AiUnitController {
         if (!track) return;
         this.lastTargetPos = { x: track.pos.x, y: track.pos.y };
 
-        this.tryJam(track.pos);
+        this.cm.tryJam(track.pos);
 
         // Hold the target at the cone edge, less the margin: as far off the
         // nose as the radar can still keep it (TWS cranks tighter, its cone is
         // 45° against the 60° search cone), so it stays illuminated while we
         // build lateral separation and slow the closure.
         const bearing = this.bearingTo(track.pos);
-        this.turnTowardAngle(bearing + this.crankSide * this.scopeEdgeOffsetDeg());
+        const now = this.scene.time.now;
+        this.turnTowardAngle(bearing + this.crankSideNow(now) * this.scopeEdgeOffsetDeg());
 
         // Follow-up shot while cranking — this is where the 220s get "spammed"
         // (fireVim220 walks outward across un-engaged tracks by itself).
-        const now = this.scene.time.now;
         if (this.orders.mayShoot && now >= this.nextShotAt && this.tryShoot(weapon, track)) {
-            this.nextShotAt = now + FIRE_COOLDOWN_MS;
-            this.tryDeployDecoy();
+            this.nextShotAt = now + this.jittered(this.timing.cooldownMs);
+            this.cm.dropChaff('elective');
         }
+    }
+
+    // The side of the beam the crank holds right now. A gambler's feint takes
+    // the nose from its own cone edge across to the far one for the middle of
+    // the crank and back. What it buys is aspect and expectation, not a starved
+    // lock: the line of sight from a target to a hull flying 6 px/s swings at
+    // speed / range, which only passes the antenna servo's 20 deg/s (ANTENNA_
+    // SLEW_RATE_DEG_PER_SEC) inside ~17 px, inside the hull itself (the test
+    // "the feint swings the line of sight far slower than the lock servo follows"
+    // measures it). The contact stays inside the cone throughout, so the crank
+    // itself never loses it.
+    private crankSideNow(now: number): number {
+        if (!this.doctrine.feints || this.ship.shipType === 'cargo') return this.crankSide;
+        const span = Math.max(1, this.timing.crankMs);
+        const done = 1 - (this.crankUntil - now) / span;
+        return done >= FEINT_START && done < FEINT_BACK ? -this.crankSide : this.crankSide;
     }
 
     // Select the weapon and pull the trigger. Returns true only if a missile
@@ -1003,28 +1377,146 @@ export class AiUnitController {
         return fired;
     }
 
+    private limp(): void {
+        this.speedFactor = Math.min(this.speedFactor, fragSettings.CRIPPLED_THROTTLE);
+        // Breaking off, it leaves a cloud behind it the moment it is hurt; from
+        // then on Countermeasures keeps no reserve.
+        if (!this.limping) this.cm.dropChaff('elective');
+        this.limping = true;
+    }
+
     private executeSkate(): void {
-        // Break our own lock and go back to searching while we run.
-        if (this.radar?.getMode() === 'stt') this.radar.enterRws();
-        if (this.lastTargetPos) this.turnAwayFrom(this.lastTargetPos);
+        // An ambusher goes dark and cold, the transmitter it popped up for one
+        // shot off again. Everyone else breaks their own lock and goes back to
+        // searching while they run.
+        if (this.doctrine.ambushes) {
+            if (this.radar?.getMode() !== 'emcon') this.radar?.enterEmcon();
+            this.runCold();
+        } else if (this.radar?.getMode() === 'stt') {
+            this.radar.enterRws();
+        }
+        if (!this.lastTargetPos) return;
+        // B.1 / B.2: bug out behind a rock or into the gas if one is close, and
+        // go dark while hidden; the follow-up shot comes out the far side.
+        const hide = this.irMode ? null : this.cover.hide(this.lastTargetPos, ['shadow', 'gas'], this.scene.time.now);
+        if (hide) {
+            if (hide.inCover) this.goDark();
+            this.turnTowardAngle(hide.headingDeg);
+            return;
+        }
+        this.turnAwayFrom(this.lastTargetPos);
+    }
+
+    // INVESTIGATE while being searched: route through gas between us and the
+    // search radar. Returns true while it steered this frame.
+    private hideInGas(): boolean {
+        const now = this.scene.time.now;
+        const threat = this.threat();
+        if (threat.kind !== 'search' || this.flight !== null || this.irMode || this.cover.resting(now)) return false;
+        const hide = this.cover.hide({ bearingDeg: threat.bearingDeg }, ['gas'], now);
+        if (!hide) return false;
+        if (hide.inCover) this.goDark();
+        this.turnTowardAngle(hide.headingDeg);
+        return true;
+    }
+
+    // What the RWR says is on us: the bearing it points down, and what kind of
+    // emission it is. A lock (STT, or a missile's pitbull) is the only kind the
+    // EVADE state answers: the Doppler notch protects against a search radar's
+    // sweep but not against a dwell on one target (decision_tree.md). Kept
+    // apart so the evade heading can ask what it is evading.
+    private threat(): { bearingDeg: number; kind: 'none' | 'search' | 'lock' | 'missile' } {
+        const rwr = this.radar?.rwrReceiver.getPrimaryRwrContact();
+        const bearingDeg = rwr?.bearingDeg
+            ?? (this.lastTargetPos ? this.bearingTo(this.lastTargetPos) : this.ship.angle);
+        if (!rwr) return { bearingDeg, kind: 'none' };
+        if (!rwr.isLocked) return { bearingDeg, kind: 'search' };
+        // A '7' is a shooter's own radar holding us for its SARH round: that is
+        // a lock on a ship, and a jammer reaches it. A '22' is a seeker in the
+        // air, which no jammer of ours can touch.
+        return { bearingDeg, kind: rwr.missile !== undefined && rwr.missile !== '7' ? 'missile' : 'lock' };
+    }
+
+    // Entry side effects of an evade (jam turn, chaff reference: Countermeasures).
+    private beginEvade(): void {
+        this.cm.beginEvade(this.threat());
     }
 
     private executeEvade(): void {
-        // Chaff first — in this sim that is what actually defeats a track.
-        this.tryDeployDecoy();
+        const now = this.scene.time.now;
+        // Chaff first - in this sim that is what actually defeats a track - but
+        // into the turn (Countermeasures.evadeChaff).
+        this.cm.evadeChaff();
 
         // Break our own lock and search while defending.
         if (this.radar?.getMode() === 'stt') this.radar.enterRws();
 
-        // Threat bearing from the RWR (points at the emitter). Defensive runs cold;
-        // aggressive beams (perpendicular) to keep the fight closer.
-        const rwr = this.radar?.rwrReceiver.getPrimaryRwrContact();
-        const threatBearing = rwr?.bearingDeg
-            ?? (this.lastTargetPos ? this.bearingTo(this.lastTargetPos) : this.ship.angle);
+        // Threat bearing from the RWR (points at the emitter).
+        const threat = this.threat();
+        const threatBearing = threat.bearingDeg;
+
+        // F.1: a wing whose flight is defending as one peels off to the point the
+        // flight ordered (a rock's shadow, the gas, or its own outboard side) so
+        // the pair reads as two contacts, one of them hidden.
+        if (this.orders.breakTo && this.flightRole === 'wing') {
+            this.executeBreak(this.orders.breakTo);
+            return;
+        }
+
+        // Defending with the jammer: nose on the shooter until the burst has
+        // had its dwell. The aim point is projected down the bearing.
+        if (this.cm.jamWindowOpen()) {
+            this.turnTowardAngle(threatBearing);
+            this.cm.jam(this.pointDown(threatBearing, JAM_AIM_RANGE_PX));
+            return;
+        }
+
+        // B.1 / B.2: under a lock a rock between us and the shooter, or the gas,
+        // is a shield (the occlusion rule); inside it the transmitter goes dark.
+        // A lock is never answered with the beam: the Doppler notch is a search
+        // filter, and STT tracks a crossing hull regardless.
+        if (threat.kind !== 'search') {
+            const hide = this.cover.hide({ bearingDeg: threatBearing }, ['shadow', 'gas'], now);
+            if (hide) {
+                if (hide.inCover) this.goDark();
+                this.turnTowardAngle(hide.headingDeg);
+                return;
+            }
+        } else if (this.personality === 'defensive') {
+            // Chosen EVADE under a mere search: beam in the clutter if there is some.
+            const notch = this.cover.notch({ bearingDeg: threatBearing }, this.cm.recentClouds(now), now);
+            if (notch) { this.turnTowardAngle(notch.headingDeg); return; }
+        }
+
+        // Defensive runs cold; aggressive beams (perpendicular) to keep the
+        // fight closer.
         const heading = this.personality === 'defensive'
             ? threatBearing + 180
             : threatBearing + 90 * this.evadeSide;
         this.turnTowardAngle(heading);
+    }
+
+    // Fly the break: toward its waypoint through terrain avoidance, and once in
+    // cover (shadow or gas, not the open outboard heading) go dark and hold.
+    private executeBreak(order: NonNullable<Orders['breakTo']>): void {
+        const arrived = this.isNearPosition(order.waypoint, BREAK_ARRIVAL_PX);
+        if (order.kind !== 'outboard' && arrived) this.goDark();
+        this.turnTowardAngle(arrived && order.kind !== 'outboard' ? this.ship.angle : order.headingDeg);
+    }
+
+    // Transmitter off and throttle cold: hidden behind terrain or in gas, where
+    // a lit radar would only give the shooter a lock to come back to.
+    private goDark(): void {
+        if (this.radar?.getMode() !== 'emcon') this.radar?.enterEmcon();
+        this.runCold();
+        // Hold the shelter: stop, rather than fly on into the rock or out of the band.
+        this.speedFactor = Math.min(this.speedFactor, COVER_HOLD_SPEED);
+    }
+
+    // A point `distPx` from us down a bearing: all an RWR bearing can give.
+    private pointDown(bearingDeg: number, distPx: number): { x: number; y: number } {
+        const rad = Phaser.Math.DegToRad(bearingDeg);
+        return { x: this.ship.x + Math.cos(rad) * distPx, y: this.ship.y + Math.sin(rad) * distPx };
     }
 
     // The extent of the world this ship flies in: the scene's own (Game.world),
@@ -1123,23 +1615,6 @@ export class AiUnitController {
         return true;
     }
 
-    // Throttled chaff drop; no-op while cooling down or out of decoys.
-    private tryDeployDecoy(): void {
-        const now = this.scene.time.now;
-        if (now < this.nextDecoyAt || this.ship.getRemainingDecoys() <= 0) return;
-        this.ship.deployDecoy();
-        this.nextDecoyAt = now + DECOY_COOLDOWN_MS;
-    }
-
-    // Burst the jammer when the target sits inside the cone the nose projects
-    // and the transmitter is off cooldown. Jamming only spoofs radars inside
-    // that cone, so a burst fired off-boresight would be wasted.
-    private tryJam(pos: { x: number; y: number }): void {
-        const radar = this.radar;
-        if (!radar || !radar.isJammerReady() || !radar.isJammerAimedAt(pos)) return;
-        radar.activateJammer();
-    }
-
     private bearingTo(pos: { x: number; y: number }): number {
         return Phaser.Math.RadToDeg(Math.atan2(pos.y - this.ship.y, pos.x - this.ship.x));
     }
@@ -1163,9 +1638,13 @@ export class AiUnitController {
     // margin: the bracket opens as wide as our scope allows and no wider. A
     // contact we work off the link, or with the transmitter off, has no cone
     // of ours to keep.
-    private closeOn(position: { x: number; y: number }): void {
+    private closeOn(position: { x: number; y: number }, track?: Track, weapon?: 'VIM-220' | 'VIM-177'): void {
         const los = this.bearingTo(position);
-        if (!this.flight?.leadAlive() || this.contactCueOnly) { this.turnTowardAngle(los); return; }
+        if (!this.flight?.leadAlive() || this.contactCueOnly) {
+            this.turnTowardAngle(track && weapon ? this.approachHeading(los, track, weapon) : los);
+            if (track && weapon && this.doctrine.trackWork === 'hold' && this.free()) this.holdRange(track, weapon);
+            return;
+        }
         const closing = this.flight.closing(this.ship, los, this.scene.time.now);
         this.speedFactor = closing.speedFactor;
         let heading = closing.headingDeg;
@@ -1174,6 +1653,57 @@ export class AiUnitController {
             heading = los + Phaser.Math.Clamp(Phaser.Math.Angle.WrapDegrees(heading - los), -limit, limit);
         }
         this.turnTowardAngle(heading);
+    }
+
+    // A holder's throttle. Out of reach, a contact coming to us is let come: the
+    // closing costs it its own separation and us nothing, and a hull standing
+    // still with its nose on the target shows its smallest echo. Inside reach it
+    // stops short, at the range where the missile works and the target's own
+    // lock is at its weakest. A contact that does not come is closed on.
+    private holdRange(track: Track, weapon: 'VIM-220' | 'VIM-177'): void {
+        const now = this.scene.time.now;
+        if (now - this.holdSeenAt > HOLD_WAIT_MS) this.holdWaitSince = null;
+        this.holdSeenAt = now;
+        const reach = this.reachPx(weapon);
+        if (track.dist <= reach) {
+            if (track.dist <= reach * HOLD_INSIDE_FRACTION) this.speedFactor = 0;
+            return;
+        }
+        const aspect = Phaser.Math.Angle.WrapDegrees(track.dir - (this.bearingTo(track.pos) + 180));
+        if (track.speed <= 0 || Math.abs(aspect) > HOLD_CLOSING_ASPECT_DEG) return;
+        this.holdWaitSince ??= now;
+        if (now - this.holdWaitSince < HOLD_WAIT_MS) this.speedFactor = 0;
+    }
+
+    // How a lone ship comes in on a contact, by the weapon it will shoot
+    // (docs/improvement-ideas A.3). The straight line down a scan-old track
+    // position is what every ship did; this shapes it.
+    //  - VIM-177: semi-active, guided on our own lock to the impact, so it wants
+    //    a collision course: the aim point leads a moving track along its course
+    //    and the lock is taken with the target near the nose.
+    //  - VIM-220: fire-and-forget. It lags to one side of the line of sight, which
+    //    keeps the target inside the TWS cone, and holds the throttle back while
+    //    the track is still maturing short of reach so it matures inside the ring
+    //    instead of being arrived at.
+    private approachHeading(losDeg: number, track: Track, weapon: 'VIM-220' | 'VIM-177'): number {
+        // The gambler comes in from the side: the contact at the edge of its scope
+        // until in reach, so the target's track has a crossing course to follow.
+        if (this.doctrine.trackWork === 'flank' && this.free() && !this.inReach(weapon, track)) {
+            return losDeg + this.approachSide * this.scopeEdgeOffsetDeg();
+        }
+        // The hunter flies the collision course whatever it carries.
+        if (weapon === 'VIM-177' || this.doctrine.trackWork === 'press') {
+            if (track.speed <= 0) return losDeg;
+            const lead = track.dist * APPROACH_LEAD_FRACTION;
+            const course = Phaser.Math.DegToRad(track.dir);
+            return this.bearingTo({
+                x: track.pos.x + Math.cos(course) * lead,
+                y: track.pos.y + Math.sin(course) * lead,
+            });
+        }
+        if (this.inReach(weapon, track)) return losDeg;
+        if (track.age < INVESTIGATE_STT_MIN_AGE) this.speedFactor = Math.min(this.speedFactor, APPROACH_220_SLOW_FACTOR);
+        return losDeg + this.approachSide * APPROACH_220_OFFSET_DEG;
     }
 
     // How far (deg) the nose may point off a contact we hold for the radar, in
@@ -1205,7 +1735,12 @@ export class AiUnitController {
         // desired bearing, it just cannot act on it. Same for a ship that has
         // landed at the end of its route.
         if (this.activity === 'inactive' || this.arrived) return;
-        const angleDelta = Phaser.Math.Angle.WrapDegrees(desiredAngleDeg - this.ship.angle);
+        // Searched in clutter, a defensive pilot flies the beam instead (B.3);
+        // every steer then goes through the chart's terrain avoidance.
+        const beamed = this.notchHeading !== null
+            && (this.state === AIState.PATROL || this.state === AIState.INVESTIGATE || this.state === AIState.HUNT);
+        const desired = this.cover.clear(beamed ? this.notchHeading! : desiredAngleDeg, this.scene.time.now);
+        const angleDelta = Phaser.Math.Angle.WrapDegrees(desired - this.ship.angle);
         const turnStep = Phaser.Math.Clamp(angleDelta, -this.turnRate, this.turnRate);
         this.ship.setAngle(this.ship.angle + turnStep);
     }
@@ -1213,6 +1748,10 @@ export class AiUnitController {
     private applyMovement(): void {
         const angleRad = Phaser.Math.DegToRad(this.ship.angle);
         const speed = this.ship.getSpeed() * this.speedFactor;
+        // The throttle is the ship's current speed, which is what its heat
+        // signature reads (Ship.irIntensityToward): a velocity set behind its
+        // back would leave a cold-running ship glowing at full power.
+        this.ship.setCurrentSpeed(speed);
         this.ship.setVelocity(Math.cos(angleRad) * speed, Math.sin(angleRad) * speed);
     }
 

@@ -280,7 +280,89 @@ const startThrowsColdStartSwitches: GameTest = {
     },
 };
 
+// A key through the real keyboard plugin's event, as a press would raise it.
+function pressKey(ctx: TestContext, key: string): void {
+    ctx.scene.input.keyboard?.emit(`keydown-${key}`);
+}
+
+const keyboardBindings: GameTest = {
+    name: 'Keys: V enters TWS, K toggles the receiver-video ring (off by default)',
+    description: 'TWS had only an on-screen button; V joins R and E. The raw-video ring is a bench '
+        + 'instrument, so it starts hidden and K shows then hides it.',
+    async run(ctx) {
+        const radar = ctx.player.radar;
+        radar.enterRws();
+        pressKey(ctx, 'V');
+        ctx.check('V enters TWS', radar.getMode() === 'tws', radar.getMode());
+
+        const ring = radar['receiverVideoRenderer'];
+        ctx.check('the player has a receiver-video ring', ring !== null);
+        ctx.check('the ring starts hidden', ring?.isShown() === false);
+        pressKey(ctx, 'K');
+        ctx.check('K shows the ring', ring?.isShown() === true);
+        pressKey(ctx, 'K');
+        ctx.check('K hides it again', ring?.isShown() === false);
+        radar.enterRws();
+    },
+};
+
+const coldStartFireButton: GameTest = {
+    name: 'Keys and pad: fire throws the next cold-start switch only while the systems are locked',
+    description: 'Space and pad A are the fire button; with the ship cold and a startup action set they '
+        + 'throw the next switch instead of launching, and once unlocked they fire as before.',
+    async run(ctx) {
+        await withPad(ctx, async pad => {
+            const controller = ctx.player.controller;
+            let thrown = 0;
+            controller?.setColdStartAction(() => { thrown++; });
+            try {
+                controller?.setSystemsLocked(true);
+                pressKey(ctx, 'SPACE');
+                await pad.press(ctx, PAD.A);
+                ctx.check('Space and A each throw a switch while cold', thrown === 2, `${thrown}`);
+                controller?.setSystemsLocked(false);
+                pressKey(ctx, 'SPACE');
+                ctx.check('unlocked, the fire button no longer throws switches', thrown === 2, `${thrown}`);
+            } finally {
+                controller?.setSystemsLocked(false);
+                controller?.setColdStartAction(null);
+            }
+        });
+    },
+};
+
+const ownAspectFromRwrBearing: GameTest = {
+    name: 'HUD: own aspect is read off the RWR bearing and absent without a threat',
+    description: 'No emitter heard: no aspect line. An emitter heard dead ahead is nose-on (hot); one '
+        + 'heard abeam is beaming. The threat\'s position is never consulted - only the bearing.',
+    async run(ctx) {
+        const ui = ctx.player.radar.getInterfaceRenderer();
+        const text = () => ui?.['aspectText'];
+        ui?.update();
+        ctx.check('no threat, no aspect line', !text() || text()?.visible === false);
+
+        const heading = ctx.player.getDirection();
+        const hear = (bearingDeg: number) =>
+            ctx.player.radar.rwrReceiver.receive('aspect-test', bearingDeg, false, ctx.scene.time.now);
+        hear(heading);
+        ui?.update();
+        ctx.check('a threat dead ahead reads HOT', text()?.visible === true && text()?.text.includes('HOT') === true, text()?.text);
+        hear(heading + 90);
+        ui?.update();
+        ctx.check('a threat abeam reads BEAMING', text()?.text.includes('BEAMING') === true, text()?.text);
+        hear(heading + 180);
+        ui?.update();
+        ctx.check('a threat astern reads COLD', text()?.text.includes('COLD') === true, text()?.text);
+        ctx.player.radar.rwrReceiver.tick(ctx.scene.time.now + 1e7);
+        ui?.update();
+        ctx.check('the line clears when the emitter goes quiet', text()?.visible === false);
+    },
+};
+
 export const gamepadTests: GameTest[] = [
+    keyboardBindings,
+    coldStartFireButton,
+    ownAspectFromRwrBearing,
     r1StepsTheModeLoop,
     lockAndBreakLock,
     defensiveAndWeaponButtons,

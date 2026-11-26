@@ -15,10 +15,12 @@ const EXHAUST_TEXTURE_KEY = 'exhaustParticle';
 //   ship.png    69×68
 //   cargo.png  166×70
 //   missile.png 30×14
+//   interceptor.png 66×34
 export const EXHAUST_NOZZLES: Record<string, { x: number; y: number }[]> = {
   ship: [{ x: 5, y: 5 }, { x: 5, y: 62 }],
   cargo: [{ x: 15, y: 17 }, { x: 15, y: 55 }],
   missile: [{ x: 2, y: 7 }],
+  interceptor: [{ x: 3, y: 12 }, { x: 3, y: 20 }],
 };
 
 export type ExhaustStyle = {

@@ -2,11 +2,19 @@ import Phaser from 'phaser';
 import { TestScene } from '../scenes/testScene';
 import { runGameTests, TestReport } from './testHarness';
 import { radarTests } from './radarTests';
-import { tacticianTests } from './tacticianTests';
 import { flightTests } from './flightTests';
 import { iffTests } from './iffTests';
 import { gamepadTests } from './gamepadTests';
 import { irTests } from './irTests';
+import { pilotTests } from './pilotTests';
+import { doctrineTests } from './doctrineTests';
+import { coverTests } from './coverTests';
+import { lifecycleTests } from './lifecycleTests';
+import { gciTests } from './gciTests';
+import { reportTests } from './reportTests';
+import { engineeringTests } from './engineeringTests';
+import { hullTests } from './hullTests';
+import { escortTests } from './escortTests';
 
 // DEV-only wiring for the in-game tests: registers the test scene and hangs the
 // runner off the window, so a run can be started from the start menu, from the
@@ -50,7 +58,8 @@ export function installTestHooks(game: Phaser.Game): void {
     // `nameFilter` is a regex on test names, to run a few tests while working
     // on them rather than the whole suite.
     testWindow.runRadarTests = async (seed?: number, nameFilter?: string) => {
-        const all = [...radarTests, ...tacticianTests, ...flightTests, ...iffTests, ...gamepadTests, ...irTests];
+        const all = [...radarTests, ...flightTests, ...iffTests, ...gamepadTests, ...irTests,
+            ...pilotTests, ...doctrineTests, ...coverTests, ...lifecycleTests, ...gciTests, ...reportTests, ...engineeringTests, ...hullTests, ...escortTests];
         const tests = nameFilter ? all.filter(t => new RegExp(nameFilter, 'i').test(t.name)) : all;
         const report = await runGameTests(game, tests, seed);
         testWindow.radarTestReport = report;

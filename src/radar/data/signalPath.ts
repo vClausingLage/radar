@@ -5,6 +5,7 @@ import {
     ANTENNA_SIDELOBE_LEVEL,
     DOPPLER_NOTCH_FLOOR,
     DOPPLER_NOTCH_WIDTH,
+    JAMMER_MASKING_FACTOR,
     JAMMER_POWER,
     RADAR_BEAM_WIDTH_DEG,
     RADAR_MAX_CROSS_SECTION,
@@ -220,9 +221,26 @@ export function detectionProbability(signal: number): number {
 // an echo out at the ring loses outright — burn-through — to the same contact
 // once it closes in or turns broadside, because the echo grows as the fourth
 // power while the noise only strengthens as the square.
-export function jammerSignal(rangePx: number, ratedRangePx: number): number {
+//
+// `receiveGain` is the victim's own antenna gain (beamGain) when the jammer sits
+// in its main beam. An antenna gathers along its beam whoever is transmitting,
+// so a beam pointed at the jammer amplifies the burst too: once, where the echo
+// earns the gain twice (sent and received). Narrowing the beam is therefore
+// still the lock's defence, but by one factor of gain and not by two.
+export function jammerSignal(rangePx: number, ratedRangePx: number, receiveGain: number = 1): number {
     if (rangePx <= 0) return Infinity;
-    return JAMMER_POWER * Math.pow(ratedRangePx / rangePx, RADAR_ONE_WAY_RANGE_POWER);
+    return JAMMER_POWER * receiveGain * Math.pow(ratedRangePx / rangePx, RADAR_ONE_WAY_RANGE_POWER);
+}
+
+// Chance an echo is still made out with a jamming burst on top of it. To a
+// receiver that is not fooled by a burst the burst is just more noise: it lifts
+// the floor from 1 to 1 + m*J, and the echo is read off the ordinary detection
+// curve against that raised floor. m is JAMMER_MASKING_FACTOR, how far an echo
+// must stand above the burst to be worth as much as one standing clear of plain
+// receiver noise.
+export function jammedDetectionProbability(echoSignal: number, jamSignal: number): number {
+    if (!Number.isFinite(jamSignal)) return detectionProbability(0);
+    return detectionProbability(echoSignal / (1 + JAMMER_MASKING_FACTOR * jamSignal));
 }
 
 // One resolution cell's worth of a chaff cloud, as a cross-section on the hull

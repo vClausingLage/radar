@@ -40,6 +40,17 @@ const RAID_TARGETS: { destination: Vector2; name: string }[] = [
 // Any raider this close to the pad or the dish has reached it.
 const RAID_TARGET_RADIUS_PX = 260;
 
+// Weather: before the raid the band slides back off the pad, so whatever comes out
+// of it has further to come in the open.
+const GAS_DRIFT_PX_PER_S = 0.6;
+const GAS_DRIFT_LIMIT_PX = 120;
+
+// The trickster: for this long raider 1 puts a participant on the raid's net that
+// is not there, this far abeam of itself - outside the dish's resolution of the
+// pair, close enough to be believed.
+const TRICK_MS = 12000;
+const TRICK_OFFSET_PX = 220;
+
 // Campaign — Level 3, "Backdoor". The picket line behind the gas has gone
 // dark; the player holds a CAP between the gas and the pad. First out of the
 // cloud is Mule 2-3, the straggler, transponder dead — a bogey until the
@@ -57,6 +68,9 @@ export default class Level3 extends CampaignLevel {
     // The raiders' common net, and how many of the raid have been launched.
     private raidNet?: FlightDatalink;
     private raidersLaunched = 0;
+    // The trickster's lie: not yet told, on the air until this time, or over.
+    private trickUntil?: number;
+    private trickExposed = false;
 
     constructor() {
         super('Level3');
@@ -80,6 +94,8 @@ export default class Level3 extends CampaignLevel {
         this.raidSeen = false;
         this.raidNet = undefined;
         this.raidersLaunched = 0;
+        this.trickUntil = undefined;
+        this.trickExposed = false;
         // No pickets: they are the raid.
     }
 
@@ -96,7 +112,8 @@ export default class Level3 extends CampaignLevel {
     }
 
     protected onAirborne(): void {
-        this.radio?.say('l3-airborne', 'l3-tasking');
+        this.radio?.say('l3-airborne', 'l3-tasking', 'l3-gas');
+        this.recedeGas(GAS_DRIFT_PX_PER_S, GAS_DRIFT_LIMIT_PX);
         this.muleSpawnAt = this.time.now + MULE_DELAY_MS;
     }
 
@@ -153,7 +170,10 @@ export default class Level3 extends CampaignLevel {
             this.raidSeen = true;
             this.showCommsHud('DISCO — NEW CONTACTS — HOSTILE. CLEARED HOT');
             this.radio?.say('l3-popup-raid', 'l3-condition-red');
+            // Disco finds their net the moment it has them to listen to.
+            if (this.raidNet) this.station?.interceptNet(this.raidNet);
         }
+        this.runTrick(now);
 
         for (const { ship, name } of this.raiders) {
             if (!ship.active || !ship.body) continue;
@@ -164,6 +184,34 @@ export default class Level3 extends CampaignLevel {
                 return;
             }
         }
+    }
+
+    // The Compact's trick (F.2): one lie, told once. Only when the pair has nothing
+    // to lose by it: both flying and armed, the player already hunting them (one of
+    // them hears its radar), and Disco reading the net. The story event is here;
+    // the lie itself lives on the net, where only an eavesdropper sees it.
+    private runTrick(now: number): void {
+        if (this.trickUntil !== undefined) {
+            if (now < this.trickUntil || this.trickExposed) return;
+            this.trickExposed = true;
+            this.radio?.say('l3-trick-over');
+            return;
+        }
+        const lead = this.raiders[0]?.ship;
+        if (!this.raidNet || !this.raidSeen || this.raiders.length < RAID_TARGETS.length || !lead) return;
+        const key = String(this.player?.id);
+        const armed = (ship: Target) => ship.active && ship.body
+            && ship.radar.getWeaponLoad('VIM-220') + ship.radar.getWeaponLoad('VIM-177') > 0;
+        if (!this.raiders.every(r => armed(r.ship))) return;
+        if (!this.raiders.some(r => r.ship.radar.rwrReceiver.getRwrSources().includes(key))) return;
+
+        const abeam = Phaser.Math.DegToRad(lead.angle + 90);
+        this.trickUntil = now + TRICK_MS;
+        this.raidNet.startDeception(
+            lead.id, { x: Math.cos(abeam) * TRICK_OFFSET_PX, y: Math.sin(abeam) * TRICK_OFFSET_PX }, this.trickUntil,
+        );
+        this.showCommsHud('DISCO — THEIR NET SHOWS THREE. I HOLD TWO. TRUST THE ECHO');
+        this.radio?.say('l3-trick');
     }
 
     private raidIsDue(now: number): boolean {

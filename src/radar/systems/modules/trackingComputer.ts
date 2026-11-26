@@ -1,6 +1,6 @@
 import Phaser from 'phaser';
 import { RadarReturn } from '../../data/radarReturn';
-import { Track } from '../../data/track';
+import { Track, TrackScanEntry } from '../../data/track';
 import { Vector2 } from '../../../types';
 import { sameResolutionCell } from '../../data/signalPath';
 import { profileStart, profileStop } from '../../../performance/profiler';
@@ -19,6 +19,7 @@ import {
   TRACK_GATE_RADIUS_PX,
   TRACK_MAX_MISSED_SCANS,
   TRACK_MIN_COURSE_SPEED_PX,
+  TRACK_SCAN_LOG_LENGTH,
 } from '../../data/radarGameSettings';
 
 type TrackState = {
@@ -43,6 +44,9 @@ type TrackState = {
   // measured updates go in (a coast has no echo to judge), so the samples
   // carry their update index and a gap stays a gap in time.
   echoSamples: { scan: number; x: number; y: number }[];
+  // What the last recorded dwell did, so the narration speaks on a change
+  // only. Unset until a dwell has been recorded.
+  lastOutcome?: TrackScanEntry['outcome'];
 };
 
 // Mode-dependent knobs the owning radar sets per update. Defaults are the
@@ -83,6 +87,9 @@ type TrackingOptions = {
   // the two separate the track goes with it: that is how chaff walks a lock
   // off a target, and why it only manages it where it out-reflects the hull.
   energyGate?: boolean;
+  // Scene ms the update runs at: stamps the scan log. Only read while the
+  // scan log is on.
+  now?: number;
 };
 
 export class TrackingComputer {
@@ -90,6 +97,29 @@ export class TrackingComputer {
   private nextTrackId = 1;
   // Updates run so far — the clock the MTI echo samples are stamped with.
   private scan = 0;
+  // Engineering narration (the console's tracker lines and a track's page).
+  // Both are off until a reader asks: the player's radar switches them on,
+  // an AI radar never does, and then none of the bookkeeping below runs.
+  private scanLogOn = false;
+  private observer: ((text: string) => void) | null = null;
+  // The MTI judgement's numbers from the last isClutterLike() call, for the
+  // note on a rejected echo: radial rate, the notch it was inside, and the
+  // baseline updates (NaN while there is no baseline yet).
+  private mtiRadial = NaN;
+  private mtiLimit = NaN;
+  // Echoes fused into the STT gate on the last update, to narrate changes.
+  private lastFused = 1;
+
+  // Keep a bounded per-dwell history on every track (Track.scanLog).
+  setScanLog(on: boolean): void {
+    this.scanLogOn = on;
+  }
+
+  // Receive the tracker's decisions as text lines, or stop (null). The caller
+  // sets this only while somebody listens; no line is built otherwise.
+  setObserver(observer: ((text: string) => void) | null): void {
+    this.observer = observer;
+  }
 
   // Called on every sweep completion (RWS) or every frame (STT). An update is
   // one scan whichever mode called it, but a search sweep and an STT frame are
@@ -106,6 +136,7 @@ export class TrackingComputer {
       courseFromMeasurements = false,
       mtiClutterDensity,
       energyGate = false,
+      now = 0,
     }: TrackingOptions = {},
   ): Track[] {
     profileStart('TrackingComputer_update');
@@ -114,7 +145,9 @@ export class TrackingComputer {
     let centroids = this.cluster(returns);
     profileStop('TrackingComputer_cluster');
     if (energyGate && this.states.length === 1) {
+      const before = centroids.length;
       centroids = this.fuseGate(centroids, this.predictedPos(this.states[0]));
+      if (this.observer) this.narrateGate(before - centroids.length + 1);
     }
     const assignment = this.associate(centroids);
     const matched = new Set<number>();
@@ -126,6 +159,9 @@ export class TrackingComputer {
       if (bestIdx >= 0) {
         matched.add(bestIdx);
         this.pushEchoSample(this.states[bestIdx], centroid, courseWindow);
+        const clutterLike = this.isClutterLike(
+          this.states[bestIdx], centroid, ownerPos, minCourseSpeed, courseWindow, mtiClutterDensity,
+        );
         this.refresh(this.states[bestIdx], centroid, {
           minCourseSpeed,
           courseWindow,
@@ -136,18 +172,36 @@ export class TrackingComputer {
           // itself within a couple of scans — an MTI filter needs pulses to
           // establish velocity too), but confidence decays and the missed-
           // scan counter runs, aging a stationary contact out.
-          accept: !this.isClutterLike(
-            this.states[bestIdx], centroid, ownerPos, minCourseSpeed, courseWindow, mtiClutterDensity,
-          ),
+          accept: !clutterLike,
         });
+        if (this.scanLogOn || this.observer) {
+          this.recordScan(this.states[bestIdx], clutterLike ? 'clutter' : 'hit', centroid.signal, now,
+            clutterLike ? this.mtiNote() : undefined, maxMissedScans);
+        }
       } else {
-        this.states.push(this.spawn(centroid));
+        const born = this.spawn(centroid);
+        this.states.push(born);
+        if (this.scanLogOn || this.observer) {
+          this.recordScan(born, 'born', centroid.signal, now,
+            `${Math.round(centroid.range)} px`, maxMissedScans);
+        }
       }
     }
 
     for (let i = 0; i < this.states.length; i++) {
       if (!matched.has(i)) {
         this.coast(this.states[i], minCourseSpeed, courseWindow);
+        if (this.scanLogOn || this.observer) {
+          this.recordScan(this.states[i], 'coast', null, now, undefined, maxMissedScans);
+        }
+      }
+    }
+    if (this.observer) {
+      for (const s of this.states) {
+        if (s.missedScans >= maxMissedScans) {
+          this.observer(`track #${s.track.id} dropped: ${s.missedScans} dwells without a believed echo, `
+            + `confidence ${s.track.confidence.toFixed(2)}`);
+        }
       }
     }
     this.states = this.states.filter(s => s.missedScans < maxMissedScans);
@@ -155,6 +209,11 @@ export class TrackingComputer {
     // Enforce the track cap (TWS): keep the highest-confidence tracks.
     if (this.states.length > maxTracks) {
       this.states.sort((a, b) => b.track.confidence - a.track.confidence);
+      if (this.observer) {
+        for (const s of this.states.slice(maxTracks)) {
+          this.observer(`track #${s.track.id} evicted: TWS keeps ${maxTracks}, confidence ${s.track.confidence.toFixed(2)} was lowest`);
+        }
+      }
       this.states = this.states.slice(0, maxTracks);
     }
 
@@ -374,6 +433,8 @@ export class TrackingComputer {
     if (mtiClutterDensity(centroid.point) < MTI_ACTIVATION_DENSITY) return false;
 
     const samples = state.echoSamples;
+    this.mtiRadial = NaN;
+    this.mtiLimit = NaN;
     if (samples.length < Math.max(2, courseWindow)) return true;
     // Updates the baseline spans — more than its sample count less one when
     // a coast left a gap in it.
@@ -404,7 +465,56 @@ export class TrackingComputer {
       * (centroid.range / TRACK_COURSE_RANGE_REF_PX) ** TRACK_COURSE_RANGE_EXPONENT;
     // Glint is a spread in range, not in angle: it does not grow with range.
     const glint = MTI_RANGE_GLINT_PX / span;
-    return Math.abs(radial) < Math.max(blind, glint);
+    this.mtiRadial = radial;
+    this.mtiLimit = Math.max(blind, glint);
+    return Math.abs(radial) < this.mtiLimit;
+  }
+
+  // The MTI judgement of the last isClutterLike(), in words.
+  private mtiNote(): string {
+    if (Number.isNaN(this.mtiRadial)) return 'MTI: no radial-rate baseline yet, echo sits in the notch';
+    return `MTI: radial ${this.mtiRadial.toFixed(2)} px/scan inside notch +-${this.mtiLimit.toFixed(2)}`;
+  }
+
+  // The STT gate fused `count` echoes into one measurement (1 = nothing to
+  // fuse). Narrated when it changes, not every frame it persists.
+  private narrateGate(count: number): void {
+    if (count === this.lastFused) return;
+    this.lastFused = count;
+    this.observer?.(count > 1
+      ? `STT gate: ${count} echoes share the gate, the lock follows their energy centroid`
+      : 'STT gate: one echo in the gate again');
+  }
+
+  // One dwell into a track's history, and the decision narrated when it
+  // changes what the track is doing (a birth, a first miss, a clutter
+  // rejection, a recovery) rather than on every uneventful repeat.
+  private recordScan(
+    state: TrackState,
+    outcome: TrackScanEntry['outcome'],
+    signal: number | null,
+    now: number,
+    note: string | undefined,
+    maxMissedScans: number,
+  ): void {
+    const track = state.track;
+    const log = this.scanLogOn ? (track.scanLog ??= []) : undefined;
+    const previous = state.lastOutcome;
+    state.lastOutcome = outcome === 'born' ? 'hit' : outcome;
+    if (log) {
+      log.push({ scan: this.scan, at: now, outcome, signal, confidence: track.confidence, note });
+      if (log.length > TRACK_SCAN_LOG_LENGTH) log.shift();
+    }
+    if (!this.observer) return;
+    const sig = signal === null ? '' : ` signal ${signal.toFixed(2)},`;
+    const conf = `confidence ${track.confidence.toFixed(2)}`;
+    if (outcome === 'born') {
+      this.observer(`track #${track.id} started at ${note}:${sig} ${conf}`);
+    } else if (outcome !== (previous ?? 'hit')) {
+      if (outcome === 'hit') this.observer(`track #${track.id} echo believed again:${sig} ${conf}`);
+      else if (outcome === 'clutter') this.observer(`track #${track.id} echo rejected as clutter-like (${note}): ${conf}`);
+      else this.observer(`track #${track.id} no echo: coasting, ${conf}, missed ${state.missedScans}/${maxMissedScans}`);
+    }
   }
 
   // One raw echo centroid into the MTI baseline, and anything older than the

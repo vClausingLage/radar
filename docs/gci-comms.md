@@ -165,21 +165,55 @@ clips directly (same voice/settings) rather than re-recording them.
 - `plr-*` (player radio voice, OpenAI): `plr-disco`, `plr-flatspin`,
   `plr-bogey-dope`, `plr-fox`.
 
-**Live interaction** (`SupportRadarComms`, Level 1 only). Two kinds of
-traffic. On request (key `C`) the player transmits "Disco, Flatspin 1-1, bogey
-dope"; Disco replies with the nearest datalink contact's BRA + range + aspect +
-identity plus a speed order — `gate`/`buster`/`saunter` picked from
-range-to-contact — or "clean" if the picture is empty. Unprompted
-(`announceNewContact`), Disco passes each new contact its dish forms once the
-track has matured, one call at a time with a gap between them, so the player
-is led to traffic without asking. Identity is declared by the scene, not the
-radar: a contact is a `bogey` until the player has put eyes on it (visual
-identification inside `VID_RANGE_PX`), after which the datalink track sitting
-on that ship is called `friendly`. Only `gci-hostile` is recorded so far — the
-`gci-bogey` / `gci-friendly` keys are already in the stitched message and the
-`AudioPlayer` skips them until the clips exist, so those declarations reach
-the player on the HUD echo only. Aspect classification (`hot`/`flanking`/
-`beaming`/`cold`) is shared with `RadarVoice` via `GameMath.getAspect`.
+**Live interaction** (`SupportRadarComms`, every campaign level). Every call is
+built from the dish's own tracks (and the player's own RWR over the datalink),
+never from the scene's ship lists. Identity comes from the scene's
+`identifyContact`: `friendly` once the player has put eyes on it, `bandit` for
+an enemy the player has tallied, `hostile` for one the controller declared,
+else `bogey`. A `bandit` with no `gci-bandit` clip falls back to `gci-hostile`.
+Bearings in bullseye and vector calls are absolute (world) degrees 000-359; BRA
+stays relative to the nose. Every call is echoed on the HUD whether or not its
+clips exist.
+
+*On request* (key `C`): the player transmits "Disco, Flatspin 1-1, bogey dope";
+Disco replies with the nearest contact's BRA + range + aspect + identity, then
+(for anything not friendly) a **vector**, then the speed order, or "clean".
+The vector is the minimum-time collision course from the player's position at
+the ship's rated speed against the dish track's course and speed
+(`interceptCourse`: smallest t with |R + V t| = s t), not a pointer at where
+the contact is now. Within 10 degrees of the player's heading it is a plain
+"vector hhh", or "commit, vector hhh" inside 900 px; up to 60 degrees off, "come
+left/right hhh"; more, "vector hhh". A target that outruns the player and is
+opening gets the line-of-sight heading.
+
+*Unprompted* (`update`, once per frame; at most one call, 12 s gap between
+calls, in priority order):
+- **spike**: a lock on the player's RWR, called only if the dish holds a
+  non-friendly track within 15 degrees of that bearing from the player (the dish
+  cannot know of a lock it sees nothing behind). Repeats every 15 s while it lasts.
+- **faded**: an announced non-friendly track the dish drops, "faded, last
+  bullseye ...". Not called for a kill (the scene reports splashes via
+  `noteSplash`) or a friendly landing.
+- **threat**: a non-friendly track newly inside 500 px of the player.
+- **contact / group**: a track matured two scans; contacts within 150 px
+  (chained) are one group: "group two, bullseye 045 for 800, hot, hostile".
+- **picture tick**: "two contacts, bullseye ..." for the non-friendly picture,
+  at most once a minute, only when the picture changed, 25 s after any other
+  unprompted call and 10 s after the story net was last busy.
+
+Spike and faded are urgent: with `RadioNet` busy they are shown unvoiced on the
+HUD instead of dropped. Everything else, including every picture tick, waits for a
+clear net (`radioBusy` is passed in from `RadioNet.isBusy()`).
+
+**Clip loading.** The declaration and picture words (bogey, friendly, bandit,
+contact, faded, group, bullseye, vector, come left, come right, commit, spike,
+threat) are recorded and listed in `GCI_CLIPS_RECORDED` in
+`supportRadarComms.ts`, which the campaign preloads. List a new key there only
+once its file is in `public/audio`; the AudioPlayer skips a key that did not load.
+
+**IFF in the campaign.** `CampaignLevel.iffAuthorized()` (default false, so
+all three story levels stay without it) is the per-level switch behind
+`iffAvailable()`; a level whose story has Anvil authorize squawking overrides it.
 
 **Missile-launch call** (`MissileCallout.announceFired`, every scene): a
 confirmed missile launch (not just a trigger pull — no lock/ammo/wrong-weapon
@@ -203,18 +237,11 @@ its clip exists. Cast and story: [campaign.md](campaign.md).
 **Clip inventory not yet recorded** (future work — vocabulary defined above,
 not wired to any game event yet):
 
-- *Identity:* `bogey`, `friendly` (both already wired into the bogey-dope /
-  new-contact calls — record them and add the keys to Level 1's preload),
-  `bandit`, `contact`, `faded`, `group`
-- *Geometry:* `bullseye`, `drag`, `angels`
-- *Routing:* `commit`, `vector`, `come-left`, `come-right`
-- *Threat:* `threat`, `defend`, `spike`, `nails`, `singer`, `heads-up`
+- *Geometry:* `drag`, `angels`
+- *Threat:* `defend`, `nails`, `singer`, `heads-up`
 - *Engage/recover:* `target`, `splash`, `abort`, `judy`, `rtb`, `pigeons`, `bingo`, `state`
 - *Admin:* `lima-charlie`, `say-again`, `wilco`, `how-copy`
 
-Bullseye is the next biggest atmosphere win per §1 — the station's own
-position is the fixed reference, so the bearing/range math is the same as the
-existing BRA call, just anchored on the station instead of the player.
 
 ---
 

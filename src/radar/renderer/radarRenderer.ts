@@ -6,6 +6,7 @@ import { Pulse } from "../systems/modules/emitter";
 import { Vector2 } from "../../types";
 import {
   DATALINK_COLOR,
+  INTERCEPTED_NET_COLOR,
   IFF_FRIENDLY_COLOR,
   IFF_MARK_RING_RADIUS_PX,
   IFF_UNKNOWN_COLOR,
@@ -22,6 +23,25 @@ import {
 } from "../data/radarGameSettings";
 import { JammerHudStatus } from "../systems/modules/jammer";
 import type { IrstContact, IrstLock } from "../systems/modules/irst";
+
+// ── Track velocity vector (scope marks) ─────────────────────────────────────
+// A track reports its speed in px per *update*: per sweep in RWS (60 frames) and
+// TWS (45), per frame in STT. The vector is drawn in one unit for all of them,
+// px per RWS sweep (60 deg at 1 deg a frame).
+// Length is that speed times a lookahead scale (a cruiser's ~6 px per sweep
+// draws as roughly the old fixed 20 px), kept inside a legible band: long
+// enough to see a slow contact's heading, short enough that a fast one does not
+// draw across the scope. These belong in
+// radarGameSettings.ts beside RADAR_TRACK_VECTOR_LENGTH_PX once that file is
+// free to take them.
+const TRACK_VECTOR_PX_PER_SWEEP_PX = 3.5;
+const TRACK_VECTOR_MIN_PX = 6;
+const TRACK_VECTOR_MAX_PX = 60;
+const FRAMES_PER_RWS_SWEEP = 60;
+// A track whose confidence has not climbed past its first two gains is as
+// likely a false alarm as a ship, and its fitted speed is the noise of a short
+// baseline: it keeps the fixed-length stub, not a length that claims a speed.
+const TRACK_VECTOR_CONFIRMED_CONFIDENCE = 0.6;
 
 // One frame of the scope's static picture: the cone, its readouts and the
 // weapons overlay the radar asks to be drawn around its returns. Optional
@@ -311,7 +331,23 @@ export class RadarRenderer {
     }
   }
 
-  renderRwsContacts(graphics: Phaser.GameObjects.Graphics, track: Track, designated = false): void {
+  // A track on a flight mate's PPLI (the escort): a hollow blue circle with no
+  // box, as it is neither a contact nor something to designate.
+  renderFriendMarks(graphics: Phaser.GameObjects.Graphics, tracks: readonly Track[]): void {
+    graphics.lineStyle(2, IFF_FRIENDLY_COLOR, 1);
+    for (const track of tracks) graphics.strokeCircle(track.pos.x, track.pos.y, IFF_MARK_RING_RADIUS_PX);
+  }
+
+  // Length of a track's velocity vector. Proportional to its speed only for
+  // the pilot's pick (and an STT lock) once confirmed; every other contact
+  // keeps the fixed stub, which says "this way" without claiming a speed.
+  private static vectorLength(track: Track, proportional: boolean, updateFrames: number): number {
+    if (!proportional || track.confidence < TRACK_VECTOR_CONFIRMED_CONFIDENCE) return RADAR_TRACK_VECTOR_LENGTH_PX;
+    const perSweep = track.speed * FRAMES_PER_RWS_SWEEP / updateFrames;
+    return Phaser.Math.Clamp(perSweep * TRACK_VECTOR_PX_PER_SWEEP_PX, TRACK_VECTOR_MIN_PX, TRACK_VECTOR_MAX_PX);
+  }
+
+  renderRwsContacts(graphics: Phaser.GameObjects.Graphics, track: Track, designated = false, sweepFrames = FRAMES_PER_RWS_SWEEP): void {
     const { x, y } = track.pos;
     const halfMarker = RADAR_CONTACT_MARKER_SIZE_PX / 2;
 
@@ -338,8 +374,9 @@ export class RadarRenderer {
     // Velocity vector line
     if (track.dir && track.speed > 0) {
       const rad = Phaser.Math.DegToRad(track.dir);
+      const length = RadarRenderer.vectorLength(track, designated, sweepFrames);
       graphics.lineStyle(2, color, 1);
-      graphics.lineBetween(x, y, x + Math.cos(rad) * RADAR_TRACK_VECTOR_LENGTH_PX, y + Math.sin(rad) * RADAR_TRACK_VECTOR_LENGTH_PX);
+      graphics.lineBetween(x, y, x + Math.cos(rad) * length, y + Math.sin(rad) * length);
     }
   }
 
@@ -386,6 +423,23 @@ export class RadarRenderer {
     }
   }
 
+  // A participant read off the enemy's own datalink: a dashed-looking hollow
+  // square (four corners) in its own colour, with no vector. It is what they
+  // say, not what any radar saw - only an echo under it makes it a ship.
+  renderInterceptedParticipant(graphics: Phaser.GameObjects.Graphics, pos: Vector2): void {
+    const r = RADAR_CONTACT_MARKER_SIZE_PX;
+    const leg = r / 2;
+    graphics.lineStyle(2, INTERCEPTED_NET_COLOR, 0.9);
+    for (const sx of [-1, 1]) {
+      for (const sy of [-1, 1]) {
+        const x = pos.x + sx * r;
+        const y = pos.y + sy * r;
+        graphics.lineBetween(x, y, x - sx * leg, y);
+        graphics.lineBetween(x, y, x, y - sy * leg);
+      }
+    }
+  }
+
   renderStt(track: Track, graphics: Phaser.GameObjects.Graphics): void {
     const { x, y } = track.pos;
     const halfMarker = RADAR_CONTACT_MARKER_SIZE_PX / 2;
@@ -401,8 +455,9 @@ export class RadarRenderer {
     // Velocity vector line
     if (track.dir && track.speed > 0) {
       const rad = Phaser.Math.DegToRad(track.dir);
+      const length = RadarRenderer.vectorLength(track, true, 1);
       graphics.lineStyle(2, 0xff0000, 1);
-      graphics.lineBetween(x, y, x + Math.cos(rad) * RADAR_TRACK_VECTOR_LENGTH_PX, y + Math.sin(rad) * RADAR_TRACK_VECTOR_LENGTH_PX);
+      graphics.lineBetween(x, y, x + Math.cos(rad) * length, y + Math.sin(rad) * length);
     }
   }
 

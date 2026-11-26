@@ -152,6 +152,7 @@ export class CfarDetector {
     bearingDeg: number,
     reachPx: number,
     now: number,
+    rateFactor: number = 1,
   ): RadarReturn | null {
     const range = Math.random() * reachPx;
     const rad = Phaser.Math.DegToRad(bearingDeg);
@@ -159,7 +160,11 @@ export class CfarDetector {
       ownerPos.x + Math.cos(rad) * range,
       ownerPos.y + Math.sin(rad) * range,
     );
-    if (Math.random() >= RADAR_FALSE_ALARM_RATE / this.noiseFloorMultiplier(point, now)) {
+    // `rateFactor` scales the thermal rate (Radar.setFalseAlarmFactor: a scene
+    // whose lesson is the false alarm turns the detector's threshold down).
+    // Factor 1 multiplies by exactly 1, so the draw and the comparison are
+    // bit-for-bit the standard detector's.
+    if (Math.random() >= RADAR_FALSE_ALARM_RATE * rateFactor / this.noiseFloorMultiplier(point, now)) {
       return null;
     }
     return {

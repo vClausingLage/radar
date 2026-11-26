@@ -4,7 +4,9 @@ import { Asteroid } from "../entities/asteroid";
 import { Structure } from "../entities/structure";
 import { PhysicsRenderer } from "./renderer/physicsRenderer";
 import { assessTouchdown, touchdownSpeed } from "./landing";
-import { landingSettings } from "../settings";
+import { blastDamage, isFragmentation, ProximityFuze } from "./blast";
+import { Ray } from "./ray";
+import { fragSettings, landingSettings } from "../settings";
 import type { Missile } from "../entities/missiles";
 
 export type CollisionDependencies = {
@@ -14,11 +16,20 @@ export type CollisionDependencies = {
   destroyPlayer: () => void;
   // The player has set down on ground by the book (see physics/landing.ts).
   onPlayerLanded: () => void;
+  // Fragmentation warheads chip hulls instead of killing on contact.
+  fragDamage: boolean;
+  // The ships a blast can reach, asked when one goes off.
+  ships: () => (PlayerShip | Target)[];
+  // A blast or a hit has cost the player's hull something, short of its loss.
+  onPlayerDamaged: () => void;
 };
 
 type CollisionGameObject = PlayerShip | Target | Missile | Phaser.GameObjects.GameObject;
 
 export class CollisionRegistrar {
+  private readonly fuze = new ProximityFuze();
+  private readonly ray = new Ray();
+
   constructor(private readonly deps: CollisionDependencies) {}
 
   register(): void {
@@ -41,6 +52,30 @@ export class CollisionRegistrar {
         if (!missile.active || !missile.scene) return;
         destroyedMissilesThisEvent.add(missile);
         missile.destroy();
+      };
+
+      // A fragmentation round that is spent here goes off here: what is near
+      // it takes the blast, and a hull it struck the direct hit instead.
+      const missileMeetsTerrain = (missile: Missile): void => {
+        const blast = this.canBlast(missile) && !destroyedMissilesThisEvent.has(missile);
+        const at = { x: missile.x, y: missile.y };
+        destroyMissileOnce(missile);
+        if (blast) this.blastAt(at, destroyShipOnce);
+      };
+      const missileMeetsShip = (missile: Missile, ship: PlayerShip | Target): void => {
+        if (!this.canBlast(missile)) {
+          destroyMissileOnce(missile);
+          destroyShipOnce(ship);
+          return;
+        }
+        // One round, one warhead, however many contact pairs it made.
+        if (destroyedMissilesThisEvent.has(missile)) return;
+        const at = { x: missile.x, y: missile.y };
+        destroyMissileOnce(missile);
+        const direct = ship instanceof Target && ship.hull === 'cargo'
+          ? fragSettings.CARGO_DIRECT_HIT_DAMAGE : fragSettings.DIRECT_HIT_DAMAGE;
+        this.damage(ship, direct, destroyShipOnce);
+        this.blastAt(at, destroyShipOnce, ship);
       };
 
       pairs.forEach((pair) => {
@@ -69,9 +104,9 @@ export class CollisionRegistrar {
         // passes over a pad (and is not lost the instant it leaves a ship
         // parked on one); only rocks and towers stop it.
         else if (this.isMissile(gameObjectA) && this.isObstacle(gameObjectB)) {
-          destroyMissileOnce(gameObjectA as Missile);
+          missileMeetsTerrain(gameObjectA as Missile);
         } else if (this.isObstacle(gameObjectA) && this.isMissile(gameObjectB)) {
-          destroyMissileOnce(gameObjectB as Missile);
+          missileMeetsTerrain(gameObjectB as Missile);
         }
 
         // Missile-Ship collision
@@ -80,20 +115,56 @@ export class CollisionRegistrar {
           const ship = gameObjectB as PlayerShip | Target;
           // Skip collision if the ship is the missile's owner
           if (missile.owner !== ship) {
-            destroyMissileOnce(missile);
-            destroyShipOnce(ship);
+            missileMeetsShip(missile, ship);
           }
         } else if (this.isShip(gameObjectA) && this.isMissile(gameObjectB)) {
           const missile = gameObjectB as Missile;
           const ship = gameObjectA as PlayerShip | Target;
           // Skip collision if the ship is the missile's owner
           if (missile.owner !== ship) {
-            destroyMissileOnce(missile);
-            destroyShipOnce(ship);
+            missileMeetsShip(missile, ship);
           }
         }
       });
     });
+  }
+
+  // Once per simulation tick: set off the rounds that have just passed their
+  // closest approach to a hull.
+  updateFuzes(missiles: Iterable<Missile>): void {
+    if (!this.deps.fragDamage) return;
+    for (const missile of [...missiles]) {
+      if (!missile.active || !missile.body) continue;
+      const ships = this.deps.ships().filter(ship => ship.active && ship.body);
+      if (!this.fuze.shouldFire(missile, ships)) continue;
+      const at = { x: missile.x, y: missile.y };
+      missile.destroy();
+      this.blastAt(at, ship => this.handleShipDestruction(ship));
+    }
+  }
+
+  private canBlast(missile: Missile): boolean {
+    return this.deps.fragDamage && isFragmentation(missile);
+  }
+
+  // The fragment shell: every hull inside its radius pays by distance, whoever
+  // fired it. `struck` has already paid for the direct hit.
+  private blastAt(
+    at: { x: number; y: number },
+    destroyShip: (ship: PlayerShip | Target) => void,
+    struck?: PlayerShip | Target,
+  ): void {
+    this.deps.physicsRenderer.spawnExplosion(at.x, at.y);
+    for (const ship of this.deps.ships()) {
+      if (ship === struck || !ship.active || !ship.body) continue;
+      const share = blastDamage(this.ray.distanceToBody(ship, at));
+      if (share > 0) this.damage(ship, share, destroyShip);
+    }
+  }
+
+  private damage(ship: PlayerShip | Target, share: number, destroyShip: (ship: PlayerShip | Target) => void): void {
+    if (ship.takeDamage(share)) destroyShip(ship);
+    else if (ship === this.deps.player) this.deps.onPlayerDamaged();
   }
 
   private isShip(obj: unknown): obj is PlayerShip | Target {

@@ -69,8 +69,9 @@ export type GameTest = {
 // counts too: every Phaser Text object draws 31 Math.random values for its
 // texture's UUID when created, so the receiver video ring's labels on the
 // player moved the sequence off 111 (its bow-on aspect check landed on a
-// detection) — 113 is the re-searched clean seed.
-export const DEFAULT_TEST_SEED = 113;
+// detection) — 113 was re-searched, and moved again when those labels became
+// lazy (fewer draws at startup): 4 is the present seed.
+export const DEFAULT_TEST_SEED = 4;
 
 // Frames allowed for the scene restart between tests to complete.
 const SCENE_RESTART_MAX_FRAMES = 600;

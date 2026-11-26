@@ -257,10 +257,14 @@ outcome is decided by energy (see the realism roadmap's jamming item):
   once per activation, so the ghost is stable. A burst that loses — burn-
   through: the echo grows as the fourth power of closing range while the
   burst only strengthens as the square — leaves the real returns untouched.
-- **STT** — the concentrated beam is *not* spoofed; each jammed frame may
-  have its return swallowed, feeding the existing missed-frame lock-break
-  counter. The flat degrade chance is a ceiling scaled by `min(J/S, 1)`, so
-  a lock with signal to burn shrugs the burst off.
+- **STT** — the concentrated beam is *not* spoofed; the burst is noise in it.
+  The beam gathers the jammer's energy as well as the echo's, so its gain
+  counts once for the burst and twice for the echo. The burst raises the noise
+  floor to `1 + JAMMER_MASKING_FACTOR × J` and the frame's return is swallowed
+  when the echo fails the ordinary detection curve against it
+  (`jammedDetectionProbability`). Starved frames feed the missed-frame
+  lock-break counter: against a nose-on fighter a burst breaks locks held
+  beyond roughly 400 px, and the lock burns through inside roughly 300 px.
 - **Either way, the victim hears it** (`registerJammingStrobes`) — a burst is
   a loud one-way emission, and the victim's RWR marks the jammer as a strobe
   at its bearing (`RwrContact.isJammer`, yellow filled diamond), replacing
@@ -327,6 +331,11 @@ dome); STT does not filter. The VIM-220 seeker (`missileRadar.ts`) runs the
 same notch, switched in when a cloud or a rock's bounds lie within
 `SEEKER_CLUTTER_REACH_PX` of its target.
 
+The thermal false alarm (`rollFalseAlarm`) takes a `rateFactor`:
+`Radar.setFalseAlarmFactor(f)` scales `RADAR_FALSE_ALARM_RATE` by `f` (a scene
+whose lesson is the false alarm turns it up). Factor 1 multiplies by exactly 1,
+so the standard detector's draws and outcomes are unchanged.
+
 ### `modules/rwr.ts` — `RwrReceiver`
 Radar Warning Receiver. A passive receiver: when another ship's emission hits
 this ship it records an `RwrContact` (bearing, locked?, jammer?, timestamp).
@@ -376,8 +385,42 @@ thing that can say whose side a contact is on, and it is used two ways:
 
 Both correlations are deliberately generous and so deliberately blind in one
 place: a hostile inside the track gate of the wingman, or exactly behind its
-RWR bearing, is masked as well. A radar with no datalink (the player's) is
-unaffected.
+RWR bearing, is masked as well. A radar with no datalink is unaffected: in every
+scene but Escort that is the player's (see below).
+
+#### The player's escort (J.2)
+The player used to have no datalink - a deliberate gap: no friend on the scope
+for PPLI to tag, so nothing for it to do. The Escort scene closes it. `scene.add.escort({ player })`
+(`flightFactory.ts`) places a friendly, scripted wing on the player's station and
+puts both radars on one `FlightDatalink`: `Flight<PlayerShip>` with
+`humanLead: true`. Nothing else changes in the radar - the same
+`setDatalink()`, `updateFriendTags()` and `RwrReceiver` friend filter that serve the
+AI flights now serve the player, with the same `PPLI_CORRELATION_PX` gate widened by
+the sweep lag. A scene that never asks leaves the player's `datalink` null and
+behaves exactly as before.
+
+What the player gets: the wing's track is tagged `friendly`, so it is on the scope
+list (a real echo, it still shadows what is behind it) but not in
+`displayedTracks()` - the scope marks it with a hollow blue circle instead of a contact, STT will not lock it, a missile
+is never guided onto it; the wing's search radar is no RWR warning; and the
+player's tracks go out on the link, so the wing is cued by what the player sees.
+The player's trigger is *not* otherwise gated: the player has no autonomous IFF
+(`iffAutonomous` false), so a track that merely answered an interrogation stays
+shootable - that call is the pilot's. The two identifications are deliberately
+different tools: PPLI is *positional* and automatic but only knows the wing, so a
+hostile that closes inside the wing's gate reads friendly (and is marked as
+one) - the same blindness the AI flights have; IFF is *by transponder* and
+needs the I key, which is how the Mule crossing your nose is told from a bogey.
+The wing's own radar tags the player's track the same way (the player's PPLI is
+on the net), so its missiles and its seeker's friend picture keep off the player.
+
+`humanLead` changes three things in `Flight`, all because a person leads by
+intent, not by plan: `chooseTactic()` is always `formation` (no bracket or
+shooter/cover can order the player about, and the wing is never told to wait for
+the lead's plan); the sort gives the wing a single group on the link instead of
+holding it back; and `closing()` keeps the wing on its station rather than running
+at the group, so it shoots from beside the player (its own track, or the player's
+on the link) and the player decides how near the fight goes.
 
 #### Shared picture, sort and launch on remote
 The same link carries each member's *hostile* surveillance tracks
@@ -518,8 +561,13 @@ PPLI picture of its flight each frame (see *Seeker PPLI* above). Guidance phases
   1. **Waypoint route** (if the player set one) — fly to WP1, then steer along
      the WP1→WP2 leg.
   2. **Mid-course** — pure pursuit toward its assigned TWS track position
-     (pursuit, not lead, because track speed is in scan units).
-3. **Terminal** — once `missileAge ≥ ACTIVE_RADAR_ACTIVATION_TIME` the onboard
+     (pursuit, not lead, because track speed is in scan units). When the updates
+     stop (launcher in EMCON, track dropped, launcher lost) it flies to the last
+     position it was given (`ActiveRadarMissile.aimPos`), as a round on its
+     inertial platform does; that position is where the target *was*, so the
+     longer the silence, the worse the aim.
+  3. **Terminal** — once within `ACTIVE_RADAR_ACTIVATION_RANGE` of the assigned
+      track, or of that last position (or past WP1 on a route), the onboard
       seeker activates, searches its forward cone and locks the nearest
       *detectable* contact. The seeker runs the same energy budget as the ship
       radar (see `data/signalPath.ts`): a candidate must return at least the
@@ -581,6 +629,54 @@ ever warned: no RWR contact for the IRST, its lock, or a VIM-90 in flight.
   what limits the shot.
 - Known simplifications: missiles and chaff carry no heat (only ships are IR
   sources); AI ships have no IRST and never fire the VIM-90.
+
+### Engineering mode: `data/engineeringLog.ts`, `renderer/engineeringConsole.ts`
+The explanatory layer: every budget the signal path already computes, printed
+as a line, so a player can read *why* the scope shows what it shows. It
+narrates; it never decides.
+
+**Where the lines come from.** `Radar` formats them and sends them through
+`eventEmitter.emitEngineering({ at, source, text })` (`radarEventEmitter.ts`),
+always behind `hasListener('engineering')` — the signal path runs per ray, and
+an AI radar has an emitter nobody hears, so it formats no string and adds no
+work. Sources: `receiver` (`Receiver.processHits` hands each integration
+group's verdict to an optional reporter, a `HitDecision`: echo × Doppler notch
+× scintillation ÷ CFAR floor = judged figure, Pd, detected or rejected, and
+whether clutter did it; plus thermal false alarms), `tracker`
+(`TrackingComputer.setObserver`: track started, first missed dwell, echo
+believed again, echo rejected by the MTI gate with its radial rate against the
+notch, dropped, evicted by the TWS cap, STT gate fusion — each on a *change*,
+not every dwell), `antenna` (`Antenna.isServoSaturated()` / `trackLagDeg()`:
+"bearing rate 28°/s > servo 20°/s", and every STT lock break with its cause),
+`jammer` (the J/S contest of a sweep or an STT frame, own burst start). A
+staring (STT) radar decides sixty times a second, so its repeated verdicts are
+throttled to one line per `ENGINEERING_STT_REPEAT_MS` unless they change.
+Nothing here draws a random number or alters a detection outcome: the reporter
+only reads what the decision used (a test runs the receiver with and without
+one on a fixed stream and compares returns and draws).
+
+**The log (I.2).** `EngineeringLog` subscribes to `'engineering'` and keeps the
+last `ENGINEERING_LOG_WINDOW_MS` (60 s) of events, never more than
+`ENGINEERING_LOG_MAX_EVENTS`. The player's radar owns one from the moment its
+renderer is attached; any other radar gets one only when something asks
+(`radar.getEngineeringLog()`), which is also what starts it narrating. API for
+the verdict panel: `radar.getEngineeringLog().eventsSince(now - 60000)` (oldest
+first, `{ at, source, text }`), `recent(n)`, `size()`, `revision()`.
+
+**The contact page (I.3).** With the scan log switched on (the player's radar:
+`TrackingComputer.setScanLog`), each track carries `scanLog?: TrackScanEntry[]`,
+at most `TRACK_SCAN_LOG_LENGTH` dwells: scan index, scene time, outcome
+(`born`, `hit`, `clutter`, `coast`), the plot's signal, the confidence after
+that dwell and a note (the MTI numbers). An AI track has no `scanLog`.
+
+**The console.** `new EngineeringConsole(scene, radar)`: toggled with **G**,
+off by default. While off it has no Text object, no listener on the radar and
+returns from `update()` at once; the first switch-on creates its one Text, pins
+it to the top-right corner (zoom-corrected like the RWR widget, and scaled by
+1/zoom so the glyphs keep their size) and shows the last
+`ENGINEERING_CONSOLE_LINES` log lines plus the page of the designated (else the
+locked) contact. It drives itself from the scene's post-update and removes
+itself, its key and its Text at shutdown; `update()` / `destroy()` are public.
 
 ### `renderer/radarRenderer.ts` — `RadarRenderer`
 Draws the cone, sweep/lock beam, contact boxes, the loadout/range/TTA readout
@@ -644,5 +740,17 @@ for the VIM-220 the active-radar activation time, range and azimuth.
   `RADAR_BEAM_WIDTH_DEG`/`RADAR_PULSE_LENGTH_PX` (the resolution cell
   `cluster()` groups returns by — shared with the ground map) in
   `radarGameSettings.ts`.
-- Jammer behaviour (duration, cooldown, cone width, error magnitude, STT degrade
-  chance) is tuned by the `JAMMER_*` constants in `radar/data/radarGameSettings.ts`.
+- Jammer behaviour (duration, cooldown, cone width, error magnitude, masking of a
+  lock) is tuned by the `JAMMER_*` constants in `radar/data/radarGameSettings.ts`.
+
+## Reading the enemy's net, and gas that moves
+
+In Level 3 the dish listens to the raiders' datalink and shows what their net says
+about its participants as orange corners. A position report is a claim: a transmitter
+can say anything. An echo is energy that came back off something. So corners with no
+cyan diamond and no return of your own under them are a ghost - the same test a real
+picture is put to when a datalink and a radar disagree.
+
+The gas band can drift (Levels 2 and 3). It is the same absorbing capsule, only
+elsewhere each frame, so the energy budget, the clutter log and the AI's cover all
+follow it, and the pickets keep their station on it.

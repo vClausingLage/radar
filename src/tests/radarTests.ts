@@ -1,6 +1,9 @@
 import Phaser from 'phaser';
+import { ActiveRadarMissile } from '../entities/missiles';
 import { GameTest, TestContext } from './testHarness';
-import { decoySettings, RADAR_DEFAULT_RANGE_PX } from '../radar/data/radarGameSettings';
+import {
+    decoySettings, JAMMER_DURATION_MS, JAMMER_MASKING_FACTOR, RADAR_DEFAULT_RANGE_PX, SIM_STEP_MS, STT_ACQUISITION_FRAMES,
+} from '../radar/data/radarGameSettings';
 import { RWR_SEEKER_KEY_PREFIX } from '../radar/systems/modules/rwr';
 import { Target } from '../entities/ship';
 
@@ -348,6 +351,92 @@ const jammingBurnsThroughCloseIn: GameTest = {
     },
 };
 
+// (f2b) The same contest against a lock. A staring beam cannot be spoofed, so
+// the burst is noise in it: the beam's gain counts once for the burst and twice
+// for the echo. Far out the noise starves the lock until it breaks; close in
+// the echo burns through. The far range has its own clean-lock control, so a
+// lock too weak to hold by itself would show.
+const LOCK_JAM_FAR_FACTOR = 0.85;
+const LOCK_JAM_CLOSE_FACTOR = 0.3;
+
+// Lock a nose-on drone, then run its jammer (or not) for a whole burst. Reports
+// how many frames the lock lasted from the start of the burst, and the J/S of
+// the dwells that were contested.
+async function lockThroughBurst(ctx: TestContext, rangeFactor: number, jam: boolean): Promise<{
+    locked: boolean; heldFrames: number; burstFrames: number; jamToSignal: number; contested: number;
+}> {
+    const radar = ctx.player.radar;
+    const drone = ctx.scene.spawnDrone({
+        bearingDeg: ctx.player.getDirection(),
+        rangePx: RADAR_DEFAULT_RANGE_PX * rangeFactor,
+        emitting: true,
+    });
+    radar.enterRws();
+    for (let tries = 0; tries < 6 && radar.getMode() !== 'stt'; tries++) {
+        await ctx.waitUntil(() => nearestTrackOffset(ctx, drone) < FAKE_TRACK_MIN_OFFSET_PX, FRAMES_PER_SWEEP * 12);
+        radar.enterStt();
+        // Past the acquisition beam, so the contest is the settled lock's.
+        await ctx.frames(STT_ACQUISITION_FRAMES + 10);
+    }
+    const locked = radar.getMode() === 'stt';
+
+    const video = (radar as unknown as { receiverVideoRenderer: { update(...args: unknown[]): void } }).receiverVideoRenderer;
+    const update = video.update.bind(video);
+    const ratios: number[] = [];
+    video.update = (...args: unknown[]): void => {
+        const contest = args[1] as { jammerSignal: number; echoSignal: number } | null;
+        if (contest && contest.echoSignal > 0 && radar.getMode() === 'stt') ratios.push(contest.jammerSignal / contest.echoSignal);
+        update(...args);
+    };
+    if (jam) drone.radar.activateJammer();
+    const burstFrames = Math.round(JAMMER_DURATION_MS / SIM_STEP_MS);
+    let heldFrames = 0;
+    while (locked && heldFrames < burstFrames && radar.getMode() === 'stt') {
+        await ctx.frames(1);
+        heldFrames++;
+    }
+    video.update = update;
+    return {
+        locked, heldFrames, burstFrames, contested: ratios.length,
+        jamToSignal: ratios.length ? ratios.reduce((a, b) => a + b, 0) / ratios.length : 0,
+    };
+}
+
+const jammingBreaksFarLock: GameTest = {
+    name: 'Jamming breaks a lock held far out',
+    description: `A nose-on drone locked at ${LOCK_JAM_FAR_FACTOR}x radar range turns its jammer on the radar: the burst `
+        + 'drowns the echo and the lock breaks before the burst is over.',
+    async run(ctx) {
+        const r = await lockThroughBurst(ctx, LOCK_JAM_FAR_FACTOR, true);
+        ctx.check('the player locked the drone', r.locked);
+        ctx.check('the burst masks the lock\'s echo', r.jamToSignal * JAMMER_MASKING_FACTOR > 1, `J/S ${r.jamToSignal.toFixed(2)} over ${r.contested} dwells`);
+        ctx.check('the lock breaks within the burst', r.locked && r.heldFrames < r.burstFrames, `held ${r.heldFrames} of ${r.burstFrames} frames`);
+    },
+};
+
+const farLockHoldsUnjammed: GameTest = {
+    name: 'The same far lock holds with no jammer running',
+    description: 'The control: same drone, same range, no burst. Nothing is contested and the lock lasts as long as the burst would.',
+    async run(ctx) {
+        const r = await lockThroughBurst(ctx, LOCK_JAM_FAR_FACTOR, false);
+        ctx.check('the player locked the drone', r.locked);
+        ctx.check('no dwell is contested', r.contested === 0, `${r.contested} contested`);
+        ctx.check('the lock holds', r.locked && r.heldFrames === r.burstFrames, `held ${r.heldFrames} of ${r.burstFrames} frames`);
+    },
+};
+
+const closeLockBurnsThrough: GameTest = {
+    name: 'Burn-through: a close lock rides out the burst',
+    description: `The same drone at ${LOCK_JAM_CLOSE_FACTOR}x radar range jams for a whole burst and the lock holds.`,
+    async run(ctx) {
+        const r = await lockThroughBurst(ctx, LOCK_JAM_CLOSE_FACTOR, true);
+        ctx.check('the player locked the drone', r.locked);
+        ctx.check('the burst is in the lock, and loses to its echo', r.contested > 0 && r.jamToSignal * JAMMER_MASKING_FACTOR < 1,
+            `J/S ${r.jamToSignal.toFixed(2)} over ${r.contested} dwells`);
+        ctx.check('the lock holds through the burst', r.locked && r.heldFrames === r.burstFrames, `held ${r.heldFrames} of ${r.burstFrames} frames`);
+    },
+};
+
 // (f3) The jammer is an emission too, and a loud one: whoever it is pointed
 // at hears it regardless of the energy contest — a burst that cannot fool the
 // radar is still being heard by it. The victim's RWR marks the jammer as a
@@ -586,6 +675,53 @@ const notchHidesABeamingHullInChaff: GameTest = {
     },
 };
 
+// The same notch in a rock's clutter, the geometry the Scree scenario is built
+// on: two identical hulls in front of identical rocks, one crossing the beam and
+// one running in. Both sit in the same clutter, so what separates them is the
+// Doppler filter alone. The rock stands behind the hull, its lit face a cell or
+// two beyond it.
+const ROCK_NOTCH_RANGE_PX = 280;
+const ROCK_NOTCH_BEHIND_PX = 135;
+
+const notchHidesABeamingHullAtARock: GameTest = {
+    name: 'Doppler notch: a hull beaming in front of a rock hides, one running in does not',
+    description: 'Two drones, each in front of a rock; the one crossing the beam is lost in the clutter '
+        + 'filter, the one closing on the radar is seen.',
+    async run(ctx) {
+        const boresight = ctx.player.getDirection();
+        const spawn = (bearingDeg: number, facingDeg: number): Target => {
+            ctx.scene.spawnAsteroid({ bearingDeg, rangePx: ROCK_NOTCH_RANGE_PX + ROCK_NOTCH_BEHIND_PX, radiusPx: 70 });
+            return ctx.scene.spawnDrone({ bearingDeg, rangePx: ROCK_NOTCH_RANGE_PX, facingDeg, speed: 0.1 });
+        };
+        const beaming = spawn(boresight - 22, boresight - 22 + 90);
+        const closing = spawn(boresight + 22, boresight + 22 + 180);
+
+        // Two sweeps: the first logs the rocks' clutter, so whatever it saw of
+        // either hull was seen without the filter.
+        await ctx.frames(FRAMES_PER_SWEEP * 2);
+        // Dwells that brought an echo of each hull, out of the tracks' own scan
+        // logs. Counting frames with a track on the hull would count one lucky
+        // echo three times over: the tracker coasts on it.
+        const startedAt = ctx.scene.time.now;
+        const echoes = { beaming: new Set<number>(), closing: new Set<number>() };
+        const sweeps = 8;
+        for (let i = 0; i < FRAMES_PER_SWEEP * sweeps; i++) {
+            await ctx.frames(1);
+            for (const track of ctx.player.radar.getTracks()) {
+                const last = track.scanLog?.[track.scanLog.length - 1];
+                if (!last || last.at < startedAt || last.outcome === 'coast') continue;
+                for (const [hull, heard] of [[beaming, echoes.beaming], [closing, echoes.closing]] as const) {
+                    if (Phaser.Math.Distance.Between(track.pos.x, track.pos.y, hull.x, hull.y) < ON_HULL_PX) heard.add(last.scan);
+                }
+            }
+        }
+        ctx.check('the closing hull echoes on most sweeps', echoes.closing.size >= sweeps / 2,
+            `${echoes.closing.size} of ${sweeps} sweeps`);
+        ctx.check('the beaming hull is mostly lost', echoes.beaming.size <= 2,
+            `${echoes.beaming.size} of ${sweeps} sweeps`);
+    },
+};
+
 // A cloud blooms round the hull that threw it, so the radar on that hull looks
 // out through its own chaff. The first range cells are the loudest echoes the
 // range law can make; the receiver's STC flattens them and the clutter map
@@ -655,6 +791,52 @@ const rwrWarnsOfMissileSeeker: GameTest = {
             FRAMES_PER_SWEEP * 10,
         );
         ctx.check('the seeker warning goes to a lock as it closes', locked);
+    },
+};
+
+// A fire-and-forget round outlives the radar that launched it. The seeker wakes
+// by range to the target, and the target's position is all it was left with.
+const seekerWakesWithoutUplink: GameTest = {
+    name: 'A VIM-220 whose launcher goes silent still wakes its seeker',
+    description: 'A VIM-220 fired from TWS, at a drone outside its activation range, and the launcher straight into EMCON (every '
+        + 'track wiped). The round flies to the last position it was given and locks the drone there. With the drone gone it '
+        + 'searches, and past the empty point it holds its heading.',
+    async run(ctx) {
+        const radar = ctx.player.radar;
+        const missiles = (): ActiveRadarMissile[] => ctx.scene.children.list.filter(
+            (o): o is ActiveRadarMissile => o instanceof ActiveRadarMissile && o.active);
+        const fireAndGoDark = async (): Promise<{ drone: Target; missile: ActiveRadarMissile | undefined }> => {
+            const drone = ctx.scene.spawnDrone({ bearingDeg: ctx.player.getDirection(), rangePx: 400 });
+            radar.enterTws();
+            const held = await ctx.waitUntil(() => radar.getTracks().length > 0, FRAMES_PER_SWEEP * 10);
+            ctx.check('player holds a TWS track to shoot on', held);
+            radar.selectWeapon('VIM-220');
+            ctx.check('missile left the rail', radar.shoot());
+            radar.enterEmcon();
+            await ctx.frames(2);
+            return { drone, missile: missiles()[0] };
+        };
+
+        const { drone, missile } = await fireAndGoDark();
+        ctx.check('the launcher holds no track', radar.getTracks().length === 0);
+        const asleep = missile !== undefined && !missile.missileRadar.isActive();
+        ctx.check('the seeker is still off', asleep);
+        const locked = await ctx.waitUntil(() => missile?.missileRadar.getLockedTargetId() != null, FRAMES_PER_SWEEP * 14);
+        ctx.check('it wakes and locks the drone on its own', locked);
+        if (missile?.active) missile.destroy();
+        drone.destroy();
+
+        const second = await fireAndGoDark();
+        second.drone.destroy();
+        const woke = await ctx.waitUntil(() => second.missile?.missileRadar.isActive() ?? false, FRAMES_PER_SWEEP * 14);
+        ctx.check('with the target gone it still wakes at the same range', woke);
+        const passed = await ctx.waitUntil(() => second.missile !== undefined && second.missile.aimPos === undefined, FRAMES_PER_SWEEP * 14);
+        ctx.check('it reaches the empty point', passed);
+        const before = second.missile ? { ...second.missile.direction } : { x: 0, y: 0 };
+        await ctx.frames(45);
+        const after = second.missile?.direction ?? { x: 0, y: 0 };
+        ctx.check('and flies on without circling it', second.missile?.active === true
+            && before.x * after.x + before.y * after.y > 0.99, `cos ${(before.x * after.x + before.y * after.y).toFixed(3)}`);
     },
 };
 
@@ -820,13 +1002,18 @@ export const radarTests: GameTest[] = [
     gasCostsRangeNotSight,
     jammingShipShowsAsFalseTrack,
     jammingBurnsThroughCloseIn,
+    jammingBreaksFarLock,
+    farLockHoldsUnjammed,
+    closeLockBurnsThrough,
     jammerShowsAsStrobe,
     mtiMasksStationaryContact,
     chaffWalksADistantLock,
     chaffBurnThroughCloseIn,
     notchHidesABeamingHullInChaff,
+    notchHidesABeamingHullAtARock,
     ownChaffIsNotATrack,
     rwrWarnsOfMissileSeeker,
+    seekerWakesWithoutUplink,
     rwrNamesTheMissile,
     seekerBlindedByTerrain,
 ];

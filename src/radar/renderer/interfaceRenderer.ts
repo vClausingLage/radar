@@ -4,7 +4,11 @@ import { RwrContact } from "../systems/modules/rwr";
 import { Ship } from "../../entities/ship";
 import { StartupStepKey, STARTUP_STEPS } from "../../audio/startup";
 import { landingSettings } from "../../settings";
+import { GameMath } from "../../math";
+import { Track } from "../data/track";
 import {
+    ANTENNA_AZIMUTH_DEG_BY_MODE,
+    ANTENNA_SWEEP_STEP_DEG,
     LOCK_WARNING_OFFSET_Y_PX,
     RADAR_BUTTON_SPACING_X_PX,
     RADAR_BUTTON_SPACING_Y_PX,
@@ -26,6 +30,25 @@ import {
     SHOT_REFUSED_SHOW_MS,
     SPEED_BUTTON_OFFSET_X_PX,
 } from "../data/radarGameSettings";
+
+// Own-aspect word colours: what the threat sees of us. Beaming is the one worth
+// flying to (it puts our echo in a search radar's Doppler notch), so it gets
+// the calm colour; nose-on is the loud one.
+const ASPECT_COLORS: Record<string, string> = {
+    hot: '#ff4040', flanking: '#ffbf00', beaming: '#00ffff', cold: '#ffffff',
+};
+const CLOSING_COLORS = { CLOSING: '#ff9900', OPENING: '#00ff00', STATION: '#ffffff' } as const;
+// Range rate (px per frame) inside which a contact is holding station. A
+// cruiser flies 0.1, so a fifth of that is a plain difference of speed or
+// heading, not a fit's wander.
+const STATION_BAND_PX = 0.02;
+// Chaff glyph above the RWR: one dot per cloud left and the count beside it,
+// drawn as strokes (no Text object: the HUD's text count is part of the seeded
+// dice stream).
+const CHAFF_DOT_RADIUS_PX = 3;
+const CHAFF_DOT_SPACING_PX = 10;
+const CHAFF_COLOR = 0xffbf00;
+const RWR_READOUT_GAP_PX = 6;
 
 // Cold-start switch states: waiting to be thrown, running its sequence, done.
 const STARTUP_COLOR_PENDING = '#ffdb4d';
@@ -54,6 +77,10 @@ export class InterfaceRenderer {
     private shotRefusedTimer?: Phaser.Time.TimerEvent;
     private rwrImage?: Phaser.GameObjects.Image;
     private rwrDirectionGraphics?: Phaser.GameObjects.Graphics;
+    // Built the first time they have something to say (a threat bearing, a
+    // designated track), not at creation: see the dice note above.
+    private aspectText?: Phaser.GameObjects.Text;
+    private closingText?: Phaser.GameObjects.Text;
     // Cold-start switches (campaign only). Present instead of the flight
     // controls until the startup procedure completes.
     private startupBtns = new Map<StartupStepKey, Phaser.GameObjects.Text>();
@@ -304,8 +331,9 @@ export class InterfaceRenderer {
     // ── Cold-start switches ────────────────────────────────────────────────
     // The campaign starts the ship powered down: the flight controls are hidden
     // and replaced by the startup switches until the procedure is complete.
-    // Deliberately mouse-only — a cold start is a drill, not a reflex, so these
-    // get no keyboard shortcuts.
+    // The switches are mouse targets; the keyboard and pad have one button
+    // between them for the drill (fire / A / START throws the next switch, in
+    // order), so a drill is never stuck behind a pointer.
 
     // Show or hide the normal ship/radar controls that sit around the hull.
     // The zoom buttons are camera-fixed and stay put.
@@ -515,6 +543,96 @@ export class InterfaceRenderer {
 
         this.updateWarnings(Boolean(primaryContact), Boolean(primaryContact?.isLocked));
         this.renderRwrDirectionDiamonds(signals);
+        this.renderChaffCount();
+        this.renderOwnAspect(primaryContact);
+        this.renderClosing();
+    }
+
+    // Chaff left, as dots and a seven-segment count above the RWR widget.
+    // Drawn into the RWR's own graphics, after it has been cleared.
+    private renderChaffCount(): void {
+        const g = this.rwrDirectionGraphics;
+        if (!g || !this.rwrImage) return;
+        const count = this.playerShip.getRemainingDecoys();
+        const x = this.rwrImage.x + CHAFF_DOT_RADIUS_PX;
+        const y = this.rwrImage.y - this.rwrImage.displayHeight - RWR_READOUT_GAP_PX;
+        g.fillStyle(CHAFF_COLOR, 1);
+        for (let i = 0; i < count; i++) {
+            g.fillCircle(x + i * CHAFF_DOT_SPACING_PX, y, CHAFF_DOT_RADIUS_PX);
+        }
+        const digitH = 12;
+        this.drawSegmentDigits(g, String(count), x + count * CHAFF_DOT_SPACING_PX + digitH, y, digitH, CHAFF_COLOR);
+    }
+
+    // What aspect am I presenting to the threat? Answered from the RWR's
+    // bearing alone: an RWR hears a direction and nothing else, so the pilot's
+    // own aspect to it is the angle between the nose and that bearing, and the
+    // threat's position is never consulted. Same bins as the BRA call
+    // (GameMath.getAspect), asked of ourselves: "if I were the target, and the
+    // observer sat on that bearing". Nothing is shown without a threat.
+    private renderOwnAspect(contact: RwrContact | null): void {
+        if (!contact) {
+            this.aspectText?.setVisible(false);
+            return;
+        }
+        const bearingRad = Phaser.Math.DegToRad(contact.bearingDeg);
+        const heading = this.playerShip.getDirection();
+        const aspect = GameMath.getAspect(
+            heading,
+            { x: 0, y: 0 },
+            { x: Math.cos(bearingRad), y: Math.sin(bearingRad) },
+        );
+        const off = Math.abs(Phaser.Math.Angle.WrapDegrees(heading - contact.bearingDeg));
+        if (!this.aspectText) {
+            this.aspectText = this.scene.add.text(0, 0, '', { font: '14px Courier', backgroundColor: '#000000aa' })
+                .setOrigin(0, 1).setScrollFactor(0).setDepth(1000);
+        }
+        if (!this.rwrImage) return;
+        this.aspectText
+            .setText(`ASPECT ${aspect.toUpperCase()} ${off.toFixed(0)}`)
+            .setColor(ASPECT_COLORS[aspect])
+            .setPosition(this.rwrImage.x, this.rwrImage.y - this.rwrImage.displayHeight - 2 * RWR_READOUT_GAP_PX - 8)
+            .setVisible(true);
+    }
+
+    // CLOSING / OPENING / STATION beside the locked (else the picked) track,
+    // from the range rate: the rate our track's fitted velocity and our own
+    // velocity make along the line between us. A track's speed is per update,
+    // so it is turned back into per frame first (a sweep in search, a frame in
+    // STT); a contact too slow to give a course reports zero speed and counts
+    // as holding still, as it does on the scope.
+    private renderClosing(): void {
+        const track = this.playerRadar.getSttTrack() ?? this.playerRadar.designatedTrack();
+        // A lock can outlive the ring; the display does not follow it out there.
+        const { x, y } = this.playerShip;
+        if (!track || Phaser.Math.Distance.Between(x, y, track.pos.x, track.pos.y) > this.playerRadar.getDisplayRange()) {
+            this.closingText?.setVisible(false);
+            return;
+        }
+        const word = this.closingWord(track);
+        if (!this.closingText) {
+            this.closingText = this.scene.add.text(0, 0, '', { font: '12px Courier', backgroundColor: '#000000aa' })
+                .setOrigin(0, 1);
+        }
+        this.closingText.setText(word).setColor(CLOSING_COLORS[word]).setPosition(track.pos.x + 14, track.pos.y - 10).setVisible(true);
+    }
+
+    private closingWord(track: Track): keyof typeof CLOSING_COLORS {
+        const own = this.playerShip;
+        const mode = this.playerRadar.getMode();
+        const updateFrames = mode === 'stt' ? 1 : (ANTENNA_AZIMUTH_DEG_BY_MODE[mode] / ANTENNA_SWEEP_STEP_DEG || 1);
+        const dx = track.pos.x - own.x;
+        const dy = track.pos.y - own.y;
+        const range = Math.hypot(dx, dy) || 1;
+        const ownRad = Phaser.Math.DegToRad(own.getDirection());
+        const trackRad = Phaser.Math.DegToRad(track.dir);
+        const trackSpeed = track.speed / updateFrames;
+        const relX = Math.cos(trackRad) * trackSpeed - Math.cos(ownRad) * own.getCurrentSpeed();
+        const relY = Math.sin(trackRad) * trackSpeed - Math.sin(ownRad) * own.getCurrentSpeed();
+        const rangeRate = (relX * dx + relY * dy) / range;
+        if (rangeRate < -STATION_BAND_PX) return 'CLOSING';
+        if (rangeRate > STATION_BAND_PX) return 'OPENING';
+        return 'STATION';
     }
 
     private getFullSpeed(ship: Ship): number {
@@ -703,6 +821,10 @@ export class InterfaceRenderer {
         this.shotRefusedHint?.destroy();
         this.rwrImage?.destroy();
         this.rwrDirectionGraphics?.destroy();
+        this.aspectText?.destroy();
+        this.closingText?.destroy();
+        this.aspectText = undefined;
+        this.closingText = undefined;
         this.sttBtn = undefined;
         this.rwsBtn = undefined;
         this.twsBtn = undefined;

@@ -5,7 +5,7 @@ import { FlightDatalink } from "../radar/systems/modules/flightDatalink";
 import { PlayerShip, Target } from "../entities/ship";
 import { Track } from "../radar/data/track";
 import { AudioPlayer } from "../audio/audioPlayer";
-import { ContactCall, ContactIdentity, SupportRadarComms } from "../audio/supportRadarComms";
+import { ContactIdentity, describeContactCall, GCI_CLIPS_RECORDED, SupportRadarComms } from "../audio/supportRadarComms";
 import { RadioLineKey, RadioNet, RadioTransmission } from "../audio/radioNet";
 import { gasCloudSettings } from "../radar/data/radarGameSettings";
 import { playerShipSettings, VID_RANGE_PX } from "../settings";
@@ -124,6 +124,8 @@ export default abstract class CampaignLevel extends Game {
     protected friendlies: Target[] = [];
     protected hostiles: Target[] = [];
     protected pickets: Target[] = [];
+    // How much of the gas band's drift the pickets have already followed.
+    private picketOffset: Vector2 = { x: 0, y: 0 };
     private callsigns = new Map<number, string>();
     // Ships identified by eye; hostiles declared (by eye or by Disco).
     protected identified = new Set<number>();
@@ -175,9 +177,15 @@ export default abstract class CampaignLevel extends Game {
 
     // The campaign is written around a radar that cannot tell friend from
     // bogey (level 1 is visual identification, by voice): no interrogators, no
-    // transponders. Revisit per level when the story wants IFF.
-    iffAvailable(): boolean {
+    // transponders. A level whose story has Anvil authorize squawking
+    // overrides iffAuthorized(); the switch itself is Game.iffAvailable(), so
+    // nothing else changes. All three story levels leave it off.
+    protected iffAuthorized(): boolean {
         return false;
+    }
+
+    iffAvailable(): boolean {
+        return this.iffAuthorized();
     }
 
     preload() {
@@ -197,6 +205,7 @@ export default abstract class CampaignLevel extends Game {
             'gci-five', 'gci-six', 'gci-seven', 'gci-eight', 'gci-nine',
             'gci-100', 'gci-200', 'gci-300', 'gci-400', 'gci-500',
             'gci-600', 'gci-700', 'gci-800', 'gci-900', 'gci-1000',
+            ...GCI_CLIPS_RECORDED,
         ];
         // Player's radio voice — GPT, matching RadarVoice's existing clips.
         // ('plr-flatspin' is loaded globally by Game.preload() — the missile
@@ -231,6 +240,7 @@ export default abstract class CampaignLevel extends Game {
         this.friendlies = [];
         this.hostiles = [];
         this.pickets = [];
+        this.picketOffset = { x: 0, y: 0 };
         this.callsigns.clear();
         this.identified.clear();
         this.declaredHostile.clear();
@@ -262,7 +272,7 @@ export default abstract class CampaignLevel extends Game {
         // each C press is answered immediately; the unprompted contact calls
         // throttle themselves.
         const net = new AudioPlayer(this, 0);
-        this.comms = new SupportRadarComms(net);
+        this.comms = new SupportRadarComms(net, key => this.cache.audio.exists(key));
         this.radio = new RadioNet(this, net, transmission => this.showRadioHud(transmission));
 
         this.commsHud = this.add.text(this.scale.width / 2, 120, '', {
@@ -441,7 +451,7 @@ export default abstract class CampaignLevel extends Game {
             return;
         }
         const call = this.comms.requestBogeyDope(this.player, this.station.getTracks(), this.identifyContact);
-        this.showCommsHud(call ? `DISCO — ${this.describeCall(call)}` : 'DISCO — PICTURE CLEAN');
+        this.showCommsHud(call ? `DISCO — ${describeContactCall(call)}` : 'DISCO — PICTURE CLEAN');
     };
 
     // Disco's own declaration of a datalink track. The dish sees geometry
@@ -451,14 +461,12 @@ export default abstract class CampaignLevel extends Game {
         const on = (ship: Target) => ship.active && ship.body
             && Phaser.Math.Distance.Between(ship.x, ship.y, track.pos.x, track.pos.y) < IDENTITY_MATCH_PX;
         if (this.friendlies.some(ship => this.identified.has(ship.id) && on(ship))) return 'friendly';
-        if (this.hostiles.some(ship => this.declaredHostile.has(ship.id) && on(ship))) return 'hostile';
+        // A hostile the player has put eyes on is a bandit; one only Disco has
+        // declared (the controller's call, no tally) is hostile.
+        const declared = this.hostiles.find(ship => this.declaredHostile.has(ship.id) && on(ship));
+        if (declared) return this.identified.has(declared.id) ? 'bandit' : 'hostile';
         return 'bogey';
     };
-
-    private describeCall(call: ContactCall): string {
-        return `BRA ${String(call.bearing).padStart(3, '0')} FOR ${Math.round(call.rangePx)}, `
-            + `${call.aspect.toUpperCase()}, ${call.identity.toUpperCase()} — ${call.speedOrder.toUpperCase()}`;
-    }
 
     protected showCommsHud(text: string): void {
         if (!this.commsHud) return;
@@ -527,6 +535,7 @@ export default abstract class CampaignLevel extends Game {
         }
 
         this.drawIdentified(this.graphics);
+        this.movePicketsWithGas();
         // Arrivals land whatever the mission state. The verdict takes the
         // player's controls, not the world's clock — the ship identified on
         // final approach still has to set down and go, or it sits on the pad
@@ -545,11 +554,19 @@ export default abstract class CampaignLevel extends Game {
         // ship is still cold on the pad — the radio is not powered yet — and
         // not over scripted traffic. EMCON does not stop these: it silences
         // our transmitter, not our receiver.
-        if (this.station && this.comms && this.isReadyForFlight() && !this.radio?.isBusy()) {
-            const call = this.comms.announceNewContact(
-                player, this.station.getTracks(), this.identifyContact, this.time.now,
-            );
-            if (call) this.showCommsHud(`DISCO — NEW CONTACT, ${this.describeCall(call)}`);
+        // The calls are built from the dish's own tracks, bullseye on the dish.
+        // The net's busy flag goes in rather than gating here: a spike or a
+        // faded track is still shown on the HUD when story traffic holds the air.
+        if (this.station && this.comms && this.isReadyForFlight()) {
+            const call = this.comms.update({
+                player,
+                tracks: this.station.getTracks(),
+                bullseye: this.station.getPosition(),
+                identify: this.identifyContact,
+                now: this.time.now,
+                radioBusy: this.radio?.isBusy() ?? false,
+            });
+            if (call) this.showCommsHud(`DISCO — ${call.text}`);
         }
 
         this.updateIdentification(player);
@@ -597,6 +614,7 @@ export default abstract class CampaignLevel extends Game {
             if (ship.active || this.splashed.has(ship.id)) continue;
             this.splashed.add(ship.id);
             this.declaredHostile.add(ship.id);
+            this.comms?.noteSplash({ x: ship.x, y: ship.y }, this.time.now);
             this.showCommsHud(`SPLASH — ${this.callsignOf(ship)}`);
             if (this.onHostileDestroyed) this.onHostileDestroyed(ship);
             else this.radio?.say('splash', 'splash-ack');
@@ -701,10 +719,10 @@ export default abstract class CampaignLevel extends Game {
     private onContinue = () => {
         if (!this.outcome) return;
         if (this.outcome === 'failed') {
-            this.scene.restart();
+            this.scene.restart({ difficulty: this.difficulty });
             return;
         }
-        this.scene.start(this.nextLevel() ?? 'StartMenu');
+        this.scene.start(this.nextLevel() ?? 'StartMenu', { difficulty: this.difficulty });
     };
 
     // A mission is left through its verdict, not walked out on.
@@ -739,10 +757,17 @@ export default abstract class CampaignLevel extends Game {
     // The band runs the full height of the world, so "behind" is simply the
     // side of its spine line the pad is not on.
 
+    // Where the spine starts now: the laid point plus whatever the band has slid.
+    private spineStart(): Vector2 {
+        const offset = this.gasClouds[0]?.driftOffset() ?? { x: 0, y: 0 };
+        return { x: GAS_FROM.x + offset.x, y: GAS_FROM.y + offset.y };
+    }
+
     private sideOfSpine(pos: Vector2): number {
         const sx = GAS_TO.x - GAS_FROM.x;
         const sy = GAS_TO.y - GAS_FROM.y;
-        return sx * (pos.y - GAS_FROM.y) - sy * (pos.x - GAS_FROM.x);
+        const start = this.spineStart();
+        return sx * (pos.y - start.y) - sy * (pos.x - start.x);
     }
 
     protected isBehindGas(pos: Vector2): boolean {
@@ -753,7 +778,35 @@ export default abstract class CampaignLevel extends Game {
     // Perpendicular distance from the spine, positive into the shadow.
     protected depthBehindSpine(pos: Vector2): number {
         const inward = this.shadowNormal();
-        return (pos.x - GAS_FROM.x) * inward.x + (pos.y - GAS_FROM.y) * inward.y;
+        const start = this.spineStart();
+        return (pos.x - start.x) * inward.x + (pos.y - start.y) * inward.y;
+    }
+
+    // Weather: the band starts to slide back into the shadow, off the pad, at
+    // `speed` px/s for at most `limitPx`. The pickets behind it hold their
+    // station on the band, not on the map (movePicketsWithGas()).
+    protected recedeGas(speed: number, limitPx: number): void {
+        const inward = this.shadowNormal();
+        this.gasClouds[0]?.startDrift({ x: inward.x * speed, y: inward.y * speed }, limitPx);
+    }
+
+    // A picket's cover is the band, so it repositions with it. Moved rather than
+    // flown: it is an emplacement under way at a pace no Doppler filter resolves.
+    private movePicketsWithGas(): void {
+        const offset = this.gasClouds[0]?.driftOffset();
+        if (!offset) return;
+        const dx = offset.x - this.picketOffset.x;
+        const dy = offset.y - this.picketOffset.y;
+        if (dx === 0 && dy === 0) return;
+        this.picketOffset = offset;
+        const margin = PICKET_WORLD_MARGIN_PX / 2;
+        for (const picket of this.pickets) {
+            if (!picket.active || !picket.body) continue;
+            picket.setPosition(
+                Phaser.Math.Clamp(picket.x + dx, margin, this.world.width - margin),
+                Phaser.Math.Clamp(picket.y + dy, margin, this.world.height - margin),
+            );
+        }
     }
 
     // Inside the gas capsule itself.
@@ -770,9 +823,10 @@ export default abstract class CampaignLevel extends Game {
     protected spinePoint(along: number, depth = 0): Vector2 {
         const dir = this.spineDirection();
         const inward = this.shadowNormal();
+        const start = this.spineStart();
         return {
-            x: GAS_FROM.x + dir.x * along + inward.x * depth,
-            y: GAS_FROM.y + dir.y * along + inward.y * depth,
+            x: start.x + dir.x * along + inward.x * depth,
+            y: start.y + dir.y * along + inward.y * depth,
         };
     }
 
@@ -786,7 +840,8 @@ export default abstract class CampaignLevel extends Game {
     protected shadowNormal(): Vector2 {
         const along = this.spineDirection();
         const normal = { x: -along.y, y: along.x };
-        const probe = { x: GAS_FROM.x + normal.x, y: GAS_FROM.y + normal.y };
+        const start = this.spineStart();
+        const probe = { x: start.x + normal.x, y: start.y + normal.y };
         return this.isBehindGas(probe) ? normal : { x: -normal.x, y: -normal.y };
     }
 

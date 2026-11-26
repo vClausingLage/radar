@@ -9,6 +9,7 @@ import { decoySettings } from "../radar/data/radarGameSettings";
 import { Exhaust, EXHAUST_NOZZLES, SHIP_EXHAUST } from "./exhaust";
 import { fitBodyToOutline } from "../physics/bodyShape";
 import { SHIP_OUTLINES } from "./spriteOutlines";
+import { fragSettings } from "../settings";
 import { irSignature } from "../radar/data/infraredPath";
 
 export abstract class Ship extends Phaser.Physics.Matter.Sprite {
@@ -28,6 +29,9 @@ export abstract class Ship extends Phaser.Physics.Matter.Sprite {
         speed: number;
         radar: Radar;
         texture?: string;
+        // The body's silhouette when it is not the texture's own: a hull drawn
+        // with a stand-in picture still echoes as the airframe it is.
+        outline?: Vector2[];
         id?: number;
     }) {
         super(params.scene.matter.world, params.x, params.y, params.texture || 'ship');
@@ -47,7 +51,7 @@ export abstract class Ship extends Phaser.Physics.Matter.Sprite {
         // than the texture's box. Must run before the friction and velocity
         // below and before the factory's setScale: setBody resets the former
         // and Phaser scales body and picture together from here on.
-        fitBodyToOutline(this, SHIP_OUTLINES[this.texture.key] ?? SHIP_OUTLINES.ship);
+        fitBodyToOutline(this, params.outline ?? SHIP_OUTLINES[this.texture.key] ?? SHIP_OUTLINES.ship);
         // Remove air friction for space physics
         this.setFrictionAir(0);
         // Set velocity using Matter physics
@@ -85,6 +89,25 @@ export abstract class Ship extends Phaser.Physics.Matter.Sprite {
 
     shutDownEngines(): void {
         for (let i = 0; i < this.getEngineCount(); i++) this.setEngineRunning(i, false);
+    }
+
+    // ── Hull integrity ─────────────────────────────────────────────────────
+    // 1 = whole. Only fragmentation damage touches it, and only in a scenario
+    // that flies with it on (Game.fragDamage()); otherwise a hit is a kill.
+    private integrity = 1;
+
+    getIntegrity(): number {
+        return this.integrity;
+    }
+
+    // Returns whether the hull is gone.
+    takeDamage(share: number): boolean {
+        this.integrity = Math.max(0, this.integrity - share);
+        return this.integrity <= 0;
+    }
+
+    isCrippled(): boolean {
+        return this.integrity < fragSettings.CRIPPLED_BELOW;
     }
 
     // ── Infrared signature ─────────────────────────────────────────────────
@@ -222,8 +245,14 @@ export function iffCodeOf(side: Side): IffCode {
     return side === 'friendly' ? IFF_CODE_PLAYER_SIDE : IFF_CODE_ENEMY_SIDE;
 }
 
+// The airframe. 'cruiser' and 'cargo' follow the ship type; an 'interceptor' is
+// a fighter (shipType 'cruiser', so doctrine is unchanged) with its own dart
+// outline, whose cross-section falls out of that body like any other hull's.
+export type HullType = 'cruiser' | 'cargo' | 'interceptor';
+
 export class Target extends Ship {
     public readonly shipType: 'cruiser' | 'cargo';
+    public readonly hull: HullType;
     public readonly side: Side;
     public controller?: AiUnitController;
 
@@ -235,13 +264,19 @@ export class Target extends Ship {
         speed: number;
         radar: Radar;
         shipType: 'cruiser' | 'cargo';
+        hull?: HullType;
         side?: Side;
     }) {
-        // Pass correct texture to parent constructor
+        const hull: HullType = params.hull ?? params.shipType;
+        // The interceptor's picture is preloaded by the scene; a scene that
+        // has not loaded it shows the cruiser's, but the body stays the dart.
+        const hasPicture = hull !== 'interceptor' || params.scene.textures.exists('interceptor');
         super({
             ...params,
-            texture: params.shipType === 'cargo' ? 'cargo' : 'ship'
+            texture: hull === 'cargo' ? 'cargo' : hull === 'interceptor' && hasPicture ? 'interceptor' : 'ship',
+            outline: hull === 'interceptor' ? SHIP_OUTLINES.interceptor : undefined,
         });
+        this.hull = hull;
         this.shipType = params.shipType;
         this.side = params.side ?? 'hostile';
     }

@@ -57,13 +57,11 @@ src/scenes/startMenu.ts  Menu, ScenarioKey ('duel' | 'occluded' | 'skirmish')
 src/scenes/cameraRig.ts  The player's view: zoom fitted to the canvas, camera led along the
                          nose (offset PPI) so the radar cone stays on a laptop screen
 src/controller/          playerController.ts (keyboard and gamepad bindings), aiUnitController.ts (intent:
-                         flies the ship; which state it is in comes from the scripted
-                         doctrine or a Tactician), jevTactician.ts (Jev decision model,
-                         DEV-only, via the /api/jev proxy in vite.config.ts holding AI_KEY
-                         from the gitignored .env). See decision_tree.md "Jev tactician"
+                         flies the ship through the scripted doctrine, varied per
+                         archetype: pilot.ts, decision_tree.md "Archetypes")
 src/controller/flight.ts  Flight: a lead + wingman pair, their formation station, the
                          intra-flight datalink, the target sort and the flight tactic
-                         (formation | shooterCover | bracket | grinder: doctrine, orders,
+                         (formation | shooterCover | bracket | feint | grinder, opened by the lead's archetype: doctrine, orders,
                          bracket geometry, shot token); the controllers ask it for
                          guidance, assignments and orders (decision_tree.md "Flights")
 src/entities/            Ship/PlayerShip/Target, missiles, asteroid, decoy, exhaust,
@@ -81,7 +79,8 @@ src/entities/            Ship/PlayerShip/Target, missiles, asteroid, decoy, exha
 src/radar/systems/radar.ts        The centre. Owns mode state, sweep, STT lock, delegates
 src/radar/systems/fireControl.ts  Weapons: launch, guidance ticks, waypoints, seeker cones
 src/radar/systems/modules/        Signal path: antenna → emitter → receiver → trackingComputer
-                                  plus rwr, jammer, missileRadar, missileGuidance,
+                                  plus rwr, emitterLocator (passive ranging from crossed
+                                  RWR bearings), jammer, missileRadar, missileGuidance,
                                   cfarDetector (clutter density for the MTI gate),
                                   terrainMapper, loadoutManager, iffInterrogator
                                   (IFF: question and answer are one-way physics,
@@ -269,8 +268,7 @@ briefing the agent is cheaper than doing the work.
 
 Package manager is **pnpm**; the deploy workflow builds
 on push to `main`, so a broken build ships. A test scene is in `src/scenes/testScene.ts` and a test suite in `src/tests/radarTests.ts`
-(signal path), `src/tests/tacticianTests.ts` (the AI's tactician seam — stubbed, no
-network) and `src/tests/iffTests.ts` (IFF), `src/tests/flightTests.ts` (formation, PPLI friend tagging, shared picture, sort, launch on remote, tactics; all scripted), `src/tests/gamepadTests.ts` (pad bindings, through a fake `navigator.getGamepads`), `src/tests/irTests.ts` (IR signature, IRST, VIM-90);
+(signal path), `src/tests/pilotTests.ts` (AI doctrine and archetypes), `src/tests/doctrineTests.ts` (RWR response, track work, flight plans by archetype), `src/tests/iffTests.ts` (IFF), `src/tests/flightTests.ts` (formation, PPLI friend tagging, shared picture, sort, launch on remote, tactics; all scripted), `src/tests/gamepadTests.ts` (pad bindings, through a fake `navigator.getGamepads`), `src/tests/irTests.ts` (IR signature, IRST, VIM-90);
 `window.runRadarTests(seed?, nameRegex?)` runs them all.
 
 ```bash

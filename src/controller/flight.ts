@@ -1,11 +1,56 @@
 import Phaser from 'phaser';
-import { Target } from '../entities/ship';
+import { Ship, Target } from '../entities/ship';
 import { FlightDatalink, FusedGroup, correlatesWithPpli } from '../radar/systems/modules/flightDatalink';
 import { Track } from '../radar/data/track';
 import { Vector2 } from '../types';
 import { LINK_TRACK_CORRELATION_PX } from '../radar/data/radarGameSettings';
-import { formationSettings, tacticSettings } from '../settings';
+import { formationSettings, tacticSettings, targetShipSettings } from '../settings';
 import { missileSettings } from '../entities/entitySettings';
+import { CoverScout, CoverSelf } from './coverScout';
+import type { Archetype } from './pilot';
+
+// F.1 Split under threat. Tuning, in the units named (kept with the module).
+const breakSettings = {
+    // ms: both members must have reported 'defending' on the link for this long
+    // before the wing breaks. A lock that flickers for a sweep is not a split.
+    DWELL_MS: 1500,
+    // ms: the break order is recomputed at most this often. The cover scout casts
+    // rays; the wing does not need a new answer per frame.
+    REFRESH_MS: 400,
+    // deg: how far off the lead's heading the outboard break points, to the
+    // wing's own side. Wide enough that two RWR diamonds read as two threats.
+    OUTBOARD_DEG: 70,
+    // px: how far ahead the outboard waypoint is placed.
+    OUTBOARD_REACH_PX: 300,
+    // frames: the longest leg to cover the wing will take (turn onto it plus the
+    // flight at cruise speed; hulls here make ~0.1 px/frame, so 3000 frames
+    // (50 s at 60 Hz) is a few hundred px). Cover further than that is no cover.
+    COVER_MAX_FRAMES: 3000,
+};
+
+// The plan the lead's archetype opens with (decision_tree.md, "Flight plans").
+const planSettings = {
+    // Stalker: the silent wing holds its shot until it is this close to the group
+    // (a VIM-220's reach), and the radiating lead hangs back at this throttle so
+    // the target's one audible emitter is the far one.
+    STALK_SHOT_PX: 450,
+    STALK_LEAD_SPEED: 0.6,
+    // Gambler: the lead runs in to here (a VIM-220's reach), then breaks to the
+    // edge of its own scope; the wing's round goes while the target follows it.
+    FEINT_TURN_PX: 450,
+    FEINT_BREAK_DEG: 60,       // asked for; the controller clamps it to the scope edge
+    // Grinder: trades shots from here, inside a VIM-220's reach and outside the
+    // range a target's jammer and chaff are burned through at its own convenience.
+    GRIND_STANDOFF_PX: 380,
+    // ms: an opener that has not produced a shot by now is not going to.
+    OPENER_MAX_MS: 120000,
+    LEAVE_MS: 15000,
+    SUPPORT_MS: 6000,          // a shot is being supported for about a crank
+};
+
+// Where the flight is in its plan. Derived from the picture, the tactic and the
+// rounds, never stored: a procedure the player can learn to read and to break.
+export type FlightPhase = 'search' | 'sort' | 'commit' | 'shoot' | 'support' | 'press' | 'leave';
 
 // A two-ship element: a lead that makes the decisions and a wingman that
 // flies on it. The Flight owns what the two share - the roster, the station
@@ -43,9 +88,11 @@ export type Assignment = {
 //                 and makes the shot on the lead's link track
 //   bracket       the pair splits to either side of the group and shoots from
 //                 there
+//   feint         the lead runs in and breaks to draw the target's attention (or
+//                 its shot) while the silent wing shoots on the lead's track
 //   grinder       both committed: one shoots and cranks while the other closes,
 //                 then they swap
-export type FlightTactic = 'formation' | 'shooterCover' | 'bracket' | 'grinder';
+export type FlightTactic = 'formation' | 'shooterCover' | 'bracket' | 'feint' | 'grinder';
 
 // What the flight tells one member to do this frame. The controller picks the
 // state and the heading; these are the limits the tactic puts on it.
@@ -57,29 +104,41 @@ export type Orders = {
     // Keep the transmitter off and work from the link: the shooter of a
     // shooter/cover. The target's RWR then hears one emitter, the lead.
     silent: boolean;
+    // F.1: set only on the wing, only while both members report 'defending' on
+    // the link: break away from the lead instead of holding formation. 'shadow'
+    // and 'gas' name a point of cover (a rock between the wing and the group, a
+    // gas band's spine); 'outboard' is the fallback, a heading off the lead's to
+    // the wing's own side. The lead's own crank stays the controller's geometry.
+    // The controller flies headingDeg (through its terrain avoidance) and holds
+    // at the waypoint; absent, nobody breaks.
+    breakTo?: BreakOrder;
+    // The plan is called off: turn away together. Nobody shoots.
+    leave?: boolean;
 };
 
-// Where the lead's tactical judgement can weigh in on the flight's plan: given
-// the tactics that are possible now, which one? Null is no opinion.
-export type TacticAdvisor = (legal: FlightTactic[]) => FlightTactic | null;
-
-// What the lead is told of its flight, in words (TacticalPicture): the wingman's
-// stance from its status page on the link, its missiles, the plan in force and
-// how many groups the link shows. Nothing here is a position or a range.
-export type FlightBriefing = {
-    wingman: 'in formation' | 'engaged' | 'defending' | 'lost';
-    wingmanMissiles: number;
-    flightTactic: FlightTactic;
-    groupsOnLink: 'none' | 'one group' | 'two or more groups';
+export type BreakOrder = {
+    kind: 'shadow' | 'gas' | 'outboard';
+    headingDeg: number;
+    waypoint: Vector2;
 };
 
 // A group as the sort remembers it: the last place it was seen, and the fused
 // link entry for it if it is on the link this frame.
 type HeldGroup = { pos: Vector2; seenAt: number; fresh: FusedGroup | null };
 
-export class Flight {
-    readonly lead: Target;
+// The lead is usually an AI Target. For the player's escort (J.2) it is the
+// PlayerShip: a flight is a roster, a station and a net, and nothing in it
+// needs the lead to be flown by a controller - only that it has a position,
+// a heading, a radar and an id on the link.
+export class Flight<L extends Ship = Target> {
+    readonly lead: L;
     readonly wing: Target;
+    // The lead is a human. A person leads by intent, not by plan: the flight
+    // flies no tactic (nothing orders the wing to wait, bracket or cover for a
+    // lead that may be doing anything), the wing takes the group the link shows
+    // without waiting for the lead's plan, and it fights from its station
+    // instead of closing - it escorts, it does not run off to the fight.
+    readonly humanLead: boolean;
     readonly datalink = new FlightDatalink();
     // +1 puts the wing on the lead's right, -1 on its left (screen frame). The
     // wing may cross to the other side to rejoin (see swapSidesIfNeeded).
@@ -99,27 +158,39 @@ export class Flight {
     private pending: { tactic: FlightTactic; since: number } | null = null;
     // Rounds on the rails when this engagement began, to tell whether the
     // flight has shot yet; and who shot last, for the grinder's alternation.
-    private engagementRounds: Map<Target, number> | null = null;
-    private lastShooter: Target | null = null;
-    private openingShooter: Target;
+    private engagementRounds: Map<Ship, number> | null = null;
+    private lastShooter: Ship | null = null;
+    private openingShooter: Ship;
 
-    // The lead's tactician, if it has one. It chooses among the tactics that are
-    // legal (legalTactics); the doctrine decides whenever it has no answer.
-    private advisor: TacticAdvisor | null = null;
+    // Whose plan this is, and whether it still stands. Null (a human lead, or no
+    // controller) flies the default doctrine.
+    private leadArchetype: Archetype | null = null;
+    private planSpent = false;
+    private openerSince = 0;
+    private feintTurned = false;
+    private leaveUntil = -Infinity;
+    private lastShotAt = -Infinity;
+
+    // F.1: the flight's chart of rocks and gas, if the scene has one; without it
+    // the break is outboard only.
+    private scout: CoverScout | null = null;
+    private defendingSince: number | null = null;
+    private breakCache: { at: number; order: BreakOrder } | null = null;
 
     private leadHeldAt = -Infinity;
     private formationSince = 0;
     private held: HeldGroup[] = [];
     private heldAt = -Infinity;
 
-    constructor(params: { lead: Target; wing: Target; wingSide?: 1 | -1 }) {
+    constructor(params: { lead: L; wing: Target; wingSide?: 1 | -1; humanLead?: boolean }) {
         this.lead = params.lead;
         this.wing = params.wing;
+        this.humanLead = params.humanLead ?? false;
         this.wingSide = params.wingSide ?? 1;
         this.openingShooter = this.wing;
     }
 
-    members(): Target[] {
+    members(): (L | Target)[] {
         return [this.lead, this.wing];
     }
 
@@ -190,14 +261,17 @@ export class Flight {
         return [...groups].sort((a, b) => azimuthOf(a) - azimuthOf(b));
     }
 
-    assignmentFor(ship: Target, now: number): Assignment | null {
+    assignmentFor(ship: Ship, now: number): Assignment | null {
         this.review(now);
         const groups = this.sortedGroups(now);
         // One group: the lead has it; the wing has it only when the tactic
-        // puts both on it (shooter/cover, bracket, grinder).
+        // puts both on it (shooter/cover, bracket, grinder). A human lead has
+        // no tactic to put it there, and nobody to hand a single group to
+        // first: the escort takes any group on the link and the player is
+        // free to take it as well.
         const group = ship === this.lead ? groups[0]
             : groups.length >= 2 ? groups[groups.length - 1]
-            : this.tactic !== 'formation' ? groups[0] : undefined;
+            : this.tactic !== 'formation' || this.humanLead ? groups[0] : undefined;
         if (!group) return null;
 
         const remote = (group.fresh?.reports ?? [])
@@ -225,7 +299,7 @@ export class Flight {
     // both members are on the same one. A pilot whose own group it has no
     // track on may fall back to any other contact - but never to its partner's,
     // or the pair would put two missiles on one target and none on the other.
-    onPartnersGroup(ship: Target, track: Track, now: number): boolean {
+    onPartnersGroup(ship: Ship, track: Track, now: number): boolean {
         // Read straight off the sort rather than through assignmentFor(): this
         // is asked by a pilot on the way to a decision and must not trigger the
         // flight's lazy review as a side effect.
@@ -243,7 +317,7 @@ export class Flight {
     }
 
     // Rounds left on a member's rails, any type.
-    private rounds(ship: Target): number {
+    private rounds(ship: Ship): number {
         return ship.radar.getWeaponLoad('VIM-220') + ship.radar.getWeaponLoad('VIM-177');
     }
 
@@ -258,8 +332,7 @@ export class Flight {
     // The doctrine: which tactic the flight should be flying given what is on
     // the link and what is on the rails. Built only from the shared picture and
     // the members' stores - never from the entity list - so it is exactly what
-    // two crews on a net could work out, and it is the one thing a Jev-flown
-    // lead will later choose in its place (decision_tree.md, "Flights").
+    // two crews on a net could work out (decision_tree.md, "Flights").
     //
     // Engagements run forward - opener, then grinder - and do not step back
     // while rounds are still unfired: a bracket half made that fell back to
@@ -267,6 +340,10 @@ export class Flight {
     // Null means no opinion: the picture has blinked, and the review leaves the
     // tactic - and any change of mind in progress - exactly as it was.
     chooseTactic(now: number): FlightTactic | null {
+        // A person leads, a plan does not: every tactic here assigns the lead a
+        // job (hold the track, take the shot, swing out to a bracket side) that
+        // a pilot cannot be ordered to by his own wingman.
+        if (this.humanLead) return 'formation';
         const groups = this.heldGroups(now);
         // No group, or several (the sort gives each member its own): nothing for
         // the pair to do together.
@@ -286,7 +363,7 @@ export class Flight {
         // split the bracket exists to beat). The group itself going away still
         // ends it: no group is 'formation' above, a stale one null just below.
         if (!this.leadHoldsGroup(now)) {
-            const underway = this.tactic === 'bracket' || this.tactic === 'shooterCover';
+            const underway = this.isOpener(this.tactic);
             return this.roundsFired() > 0 || underway ? null : 'formation';
         }
 
@@ -297,66 +374,85 @@ export class Flight {
         if (!leadArmed || !wingArmed) return 'shooterCover';
 
         if (this.roundsFired() > 0) return 'grinder';
-        if (this.tactic === 'bracket' || this.tactic === 'shooterCover') return this.tactic;
+        if (this.isOpener(this.tactic)) return this.tactic;
+        // An opener that was beaten is not tried again in the same fight.
+        if (this.planSpent) return 'grinder';
 
         // Both armed, nothing fired. Far off, there is room to split before the
         // shot; near, the quiet shot is the one to take, if the wing can take
         // it - a VIM-220 is the only round that can fly on the link.
         const rangePx = Phaser.Math.Distance.Between(this.lead.x, this.lead.y, group.pos.x, group.pos.y);
+        const quietShot = this.wing.radar.getWeaponLoad('VIM-220') > 0;
+        switch (this.leadArchetype) {
+            // The silent shooter at any range: patience buys the room.
+            case 'stalker': if (quietShot) return 'shooterCover'; break;
+            // Room to run in, and a round to fly while the target watches.
+            case 'gambler': if (quietShot && rangePx > planSettings.FEINT_TURN_PX) return 'feint'; break;
+            // No trick: alternate shots from the edge of reach.
+            case 'grinder': return 'grinder';
+        }
         if (rangePx > tacticSettings.BRACKET_ENTRY_PX) return 'bracket';
-        return this.wing.radar.getWeaponLoad('VIM-220') > 0 ? 'shooterCover' : 'grinder';
+        return quietShot ? 'shooterCover' : 'grinder';
     }
 
-    // The tactics that are possible right now - the only ones a tactician is
-    // offered. Code rules on what is possible, the tactician on what is wise
-    // (decision_tree.md, "Jev tactician"). Built from the same inputs as
-    // chooseTactic - the shared picture and the stores - and always including
-    // what the doctrine would choose, so declining to ask costs nothing.
-    //   formation     always: flying on the lead is never impossible
-    //   shooterCover  one group, the lead holds a track, and somebody has a
-    //                 round to shoot (not a bracket half made, and not once a
-    //                 fight with both armed has gone on to the grinder)
-    //   bracket       one group the lead holds, both armed, nothing fired yet,
-    //                 and room to split (or already under way)
-    //   grinder       both armed and committed: rounds fired, or the group too
-    //                 near to split
-    legalTactics(now: number): FlightTactic[] {
-        const legal: FlightTactic[] = ['formation'];
+    private isOpener(tactic: FlightTactic): boolean {
+        return tactic === 'bracket' || tactic === 'shooterCover' || tactic === 'feint';
+    }
+
+    // The lead's controller hands over its archetype when it joins.
+    setLeadArchetype(archetype: Archetype): void {
+        this.leadArchetype = archetype;
+    }
+
+    // Where the plan stands (tests, DEV label).
+    phase(now: number): FlightPhase {
+        this.review(now);
+        if (now < this.leaveUntil) return 'leave';
         const groups = this.heldGroups(now);
-        if (groups.length !== 1 || !this.wingAlive() || !this.leadAlive()) return legal;
-        const group = groups[0];
-        if (!group.fresh || !this.leadHoldsGroup(now)) return legal;
+        if (groups.length === 0) return 'search';
+        if (now - this.lastShotAt < planSettings.SUPPORT_MS) return 'support';
+        if (this.tactic === 'formation') return 'sort';
+        if (this.roundsFired() > 0) return 'press';
+        return this.members().some(ship => this.tacticOrders(ship, now).mayShoot) ? 'shoot' : 'commit';
+    }
 
-        const leadArmed = this.rounds(this.lead) > 0;
-        const wingArmed = this.rounds(this.wing) > 0;
-        if (!leadArmed && !wingArmed) return legal;
-        if (!leadArmed || !wingArmed) return [...legal, 'shooterCover'];
-
+    // The abort rules: is the plan beaten? A silent shooter that is itself locked
+    // has been found, so the surprise the stalker's and the gambler's openers
+    // are built on is gone; an opener that never comes to a shot has been
+    // out-waited; and a stalker without a round that flies on the link has
+    // nothing left to be quiet with. 'press' falls back to the grinder, 'leave'
+    // breaks contact. The hunter and the grinder have no trick to lose: they
+    // press until the rails are empty.
+    private abort(now: number): 'press' | 'leave' | null {
+        if (this.planSpent || this.tactic === 'formation') return null;
+        const stalker = this.leadArchetype === 'stalker';
+        if (!stalker && this.leadArchetype !== 'gambler') return null;
         const fired = this.roundsFired() > 0;
-        const rangePx = Phaser.Math.Distance.Between(this.lead.x, this.lead.y, group.pos.x, group.pos.y);
-        const room = this.tactic === 'bracket' || rangePx > tacticSettings.BRACKET_ENTRY_PX;
-        if (!fired && room) legal.push('bracket');
-        if (!fired && this.tactic !== 'bracket') legal.push('shooterCover');
-        if (fired || !room || this.tactic === 'bracket') legal.push('grinder');
-        return legal;
+        if (stalker && fired && this.members().every(ship => ship.radar.getWeaponLoad('VIM-220') === 0)) return 'leave';
+        if (fired || !this.isOpener(this.tactic)) return null;
+        const found = this.datalink.statusOf(this.wing.id, now)?.stance === 'defending';
+        if (!found && now - this.openerSince <= planSettings.OPENER_MAX_MS) return null;
+        return stalker ? 'leave' : 'press';
     }
 
-    // The lead's tactician; the Flight asks it, never the wing's.
-    setTacticAdvisor(advisor: TacticAdvisor | null): void {
-        this.advisor = advisor;
+    // The gambler's lead has broken: it reached its turn, or the target locked it
+    // first - which is what it came in for. Latched until the opener ends.
+    private feintDrawn(now: number): boolean {
+        if (this.tactic !== 'feint') return false;
+        const group = this.heldGroups(now)[0];
+        if (group && Phaser.Math.Distance.Between(this.lead.x, this.lead.y, group.pos.x, group.pos.y) <= planSettings.FEINT_TURN_PX) {
+            this.feintTurned = true;
+        }
+        if (this.datalink.statusOf(this.lead.id, now)?.stance === 'defending') this.feintTurned = true;
+        return this.feintTurned;
     }
 
-    // The flight as the lead is told of it: what the wingman says on the link,
-    // and the plan.
-    briefing(now: number): FlightBriefing {
-        const status = this.datalink.statusOf(this.wing.id, now);
-        const groups = this.heldGroups(now).length;
-        return {
-            wingman: this.wingAlive() && status ? status.stance : 'lost',
-            wingmanMissiles: status?.missiles ?? 0,
-            flightTactic: this.tactic,
-            groupsOnLink: groups === 0 ? 'none' : groups === 1 ? 'one group' : 'two or more groups',
-        };
+    private setTactic(tactic: FlightTactic, now: number): void {
+        if (tactic === 'formation' && this.tactic !== 'formation') this.formationSince = now;
+        this.tactic = tactic;
+        this.pending = null;
+        this.openerSince = now;
+        this.feintTurned = false;
     }
 
     // Does the lead's own radar hold a track in the (single) group? A track near
@@ -380,29 +476,29 @@ export class Flight {
         // frame loop at the very moment the player scores. The survivor flies
         // on as a single ship.
         if (!this.wingAlive() || !this.leadAlive()) {
-            if (this.tactic !== 'formation') this.formationSince = now;
-            this.tactic = 'formation';
-            this.pending = null;
+            this.setTactic('formation', now);
+            this.leaveUntil = -Infinity;
             return;
         }
+        if (now < this.leaveUntil) return;
         if (now - this.reviewedAt < tacticSettings.REVIEW_MS) return;
         this.reviewedAt = now;
 
-        const scripted = this.chooseTactic(now);
-        if (scripted === null) return;
-        // The lead's tactician may name the plan among the legal ones. Its answer
-        // goes through the same dwell as the doctrine's: a picture it changes its
-        // mind about every look cannot make the flight flicker. A dead lead's
-        // brain is never asked: its controller is gone with the ship, and the
-        // closure it registered here would otherwise keep firing requests.
-        const legal = this.legalTactics(now);
-        const advised = this.advisor && this.leadAlive() && legal.length >= 2 ? this.advisor(legal) : null;
-        const desired = advised !== null && legal.includes(advised) ? advised : scripted;
+        // Beaten plans are dropped at once: a dwell would be spent in the shot.
+        const abort = this.abort(now);
+        if (abort) {
+            this.planSpent = true;
+            if (abort === 'leave') this.leaveUntil = now + planSettings.LEAVE_MS;
+            this.setTactic(abort === 'leave' ? 'formation' : 'grinder', now);
+            return;
+        }
+
+        const desired = this.chooseTactic(now);
+        if (desired === null) return;
         if (desired === this.tactic) { this.pending = null; return; }
         if (this.pending?.tactic !== desired) this.pending = { tactic: desired, since: now };
         if (now - this.pending.since < tacticSettings.DWELL_MS) return;
 
-        this.pending = null;
         // An engagement that breaks off (the group lost for a spell while the
         // pair cranks and skates) and re-forms is the same engagement: the
         // rounds already fired still count, so it resumes as the grinder
@@ -411,10 +507,10 @@ export class Flight {
         if (this.tactic === 'formation'
             && (!this.engagementRounds || now - this.formationSince > tacticSettings.ENGAGEMENT_MEMORY_MS)) {
             this.openingShooter = this.lastShooter === this.wing && this.rounds(this.lead) > 0 ? this.lead : this.wing;
+            this.planSpent = false;
             this.engagementRounds = new Map(this.members().map(ship => [ship, this.rounds(ship)]));
         }
-        if (desired === 'formation') this.formationSince = now;
-        this.tactic = desired;
+        this.setTactic(desired, now);
     }
 
     // Who takes the shot under shooter/cover: the wing, while it holds a
@@ -423,7 +519,7 @@ export class Flight {
     // engagement broke off and re-formed (the turn at the trigger carries over),
     // fixed when the engagement opens so that the wing's own shot does not hand
     // the lead one in the same breath - the second shot is the grinder's.
-    private coverShooter(): Target {
+    private coverShooter(): Ship {
         const wingCanFly = this.wing.radar.getWeaponLoad('VIM-220') > 0;
         const leadArmed = this.rounds(this.lead) > 0;
         if (!wingCanFly) return leadArmed ? this.lead : this.wing;
@@ -433,7 +529,7 @@ export class Flight {
 
     // The grinder's shot token: the member that did not shoot last, unless it
     // has nothing left to shoot.
-    private grinderShooter(): Target {
+    private grinderShooter(): Ship {
         const other = this.lastShooter === this.lead ? this.wing : this.lead;
         return this.lastShooter === null || this.rounds(other) > 0 ? other : this.lastShooter;
     }
@@ -441,7 +537,7 @@ export class Flight {
     // The angle (deg) between the two members as the group sees them: how far
     // apart the target would have to look to keep both in one scan.
     splitDeg(groupPos: Vector2): number {
-        const seen = (ship: Target): number => Phaser.Math.RadToDeg(Math.atan2(ship.y - groupPos.y, ship.x - groupPos.x));
+        const seen = (ship: Ship): number => Phaser.Math.RadToDeg(Math.atan2(ship.y - groupPos.y, ship.x - groupPos.x));
         return Math.abs(Phaser.Math.Angle.WrapDegrees(seen(this.lead) - seen(this.wing)));
     }
 
@@ -456,18 +552,85 @@ export class Flight {
             || nearestPx <= tacticSettings.BRACKET_ABANDON_PX;
     }
 
-    ordersFor(ship: Target, now: number): Orders {
+    // The flight's chart, so a break away can head for cover (F.1).
+    setCoverScout(scout: CoverScout | null): void {
+        this.scout = scout;
+    }
+
+    // The orders for a member: the tactic's limits, and on the wing the break
+    // away when the whole flight is on the defensive (breakOrder).
+    ordersFor(ship: Ship, now: number): Orders {
+        const orders = this.tacticOrders(ship, now);
+        const breakTo = ship === this.wing ? this.breakOrder(now) : null;
+        return breakTo ? { ...orders, breakTo } : orders;
+    }
+
+    // F.1: when both members take a lock (both report 'defending' on the link,
+    // the wingman's status page the lead reads anyway), a wing that held
+    // formation would sit a station-width from a lead the same missile is
+    // already tracking, and the player's radar would read one contact. The wing
+    // peels off instead: to cover if there is a rock or gas band the target's
+    // line to it passes through (the pair then reads as two diamonds, one of
+    // them shielded), otherwise outboard. The threat is the flight's held
+    // group, the same picture the sort works from; with none on the link there
+    // is no bearing to hide from and the break is outboard. Deterministic and
+    // dwell-gated, recomputed every REFRESH_MS.
+    private breakOrder(now: number): BreakOrder | null {
+        const defending = (ship: Ship): boolean => this.datalink.statusOf(ship.id, now)?.stance === 'defending';
+        if (!this.leadAlive() || !this.wingAlive() || !defending(this.lead) || !defending(this.wing)) {
+            this.defendingSince = null;
+            this.breakCache = null;
+            return null;
+        }
+        if (this.defendingSince === null) this.defendingSince = now;
+        if (now - this.defendingSince < breakSettings.DWELL_MS) return null;
+        if (this.breakCache && now - this.breakCache.at < breakSettings.REFRESH_MS) return this.breakCache.order;
+
+        const self: CoverSelf = {
+            x: this.wing.x, y: this.wing.y, headingDeg: this.wing.angle,
+            speed: this.wing.getSpeed(), turnRateDeg: targetShipSettings.TURN_RATE_CRUISER,
+        };
+        const threat = this.heldGroups(now)[0]?.pos;
+        let order: BreakOrder | null = null;
+        if (this.scout && threat) {
+            const plans = [this.scout.shadowHeading(self, threat), this.scout.gasRoute(self, threat)]
+                .filter((plan): plan is NonNullable<typeof plan> => plan !== null && plan.arrivalFrames <= breakSettings.COVER_MAX_FRAMES);
+            plans.sort((a, b) => a.arrivalFrames - b.arrivalFrames);
+            const best = plans[0];
+            if (best) order = { kind: best.kind === 'gas' ? 'gas' : 'shadow', headingDeg: best.headingDeg, waypoint: best.waypoint };
+        }
+        if (!order) {
+            const desired = this.lead.angle + this.outboardSide(this.wing) * breakSettings.OUTBOARD_DEG;
+            const headingDeg = this.scout ? this.scout.clearHeading(self, desired) : desired;
+            const rad = Phaser.Math.DegToRad(headingDeg);
+            order = {
+                kind: 'outboard', headingDeg,
+                waypoint: { x: this.wing.x + Math.cos(rad) * breakSettings.OUTBOARD_REACH_PX, y: this.wing.y + Math.sin(rad) * breakSettings.OUTBOARD_REACH_PX },
+            };
+        }
+        this.breakCache = { at: now, order };
+        return order;
+    }
+
+    private tacticOrders(ship: Ship, now: number): Orders {
         this.review(now);
         const tactic = this.tactic;
         const isWing = ship === this.wing;
+        if (now < this.leaveUntil) return { tactic, mayShoot: false, silent: false, leave: true };
         switch (tactic) {
             case 'shooterCover':
                 return {
                     tactic,
-                    mayShoot: ship === this.coverShooter(),
+                    mayShoot: ship === this.coverShooter() && this.stalkShotReady(ship, now),
                     // Silent only while the wing is the shooter and can fly the
                     // round on the link; if it holds only SARH rounds it has to
                     // radiate to shoot at all.
+                    silent: isWing && this.wing.radar.getWeaponLoad('VIM-220') > 0,
+                };
+            case 'feint':
+                return {
+                    tactic,
+                    mayShoot: isWing && this.feintDrawn(now),
                     silent: isWing && this.wing.radar.getWeaponLoad('VIM-220') > 0,
                 };
             case 'bracket':
@@ -480,7 +643,8 @@ export class Flight {
                 // a lead that shot on its first mature track would pre-empt
                 // the quiet shot shooter/cover is there to take. Two groups
                 // are the sort's, and a lone ship has no one to wait for.
-                const waiting = this.wingAlive() && this.heldGroups(now).length === 1;
+                // (A human lead never makes one: the wing is free to shoot.)
+                const waiting = !this.humanLead && this.wingAlive() && this.heldGroups(now).length === 1;
                 // A fight that has lost its picture for a spell is still on: the
                 // turn at the trigger is not forgotten just because the group is
                 // not on the link this frame.
@@ -498,6 +662,14 @@ export class Flight {
                 };
             }
         }
+    }
+
+    // A stalker's wing closes for its shot; anyone else's shoots on the ring.
+    private stalkShotReady(ship: Ship, now: number): boolean {
+        if (this.leadArchetype !== 'stalker' || ship !== this.wing) return true;
+        const group = this.heldGroups(now)[0];
+        return !group
+            || Phaser.Math.Distance.Between(ship.x, ship.y, group.pos.x, group.pos.y) <= planSettings.STALK_SHOT_PX;
     }
 
     // Deconfliction: may `ship` fire at a target at `targetPos` without its
@@ -541,13 +713,14 @@ export class Flight {
     // its partner. Two ships that each cranked toward the world centre, or
     // toward their own line of sight to a group that sits between them, would
     // swing across one another's noses.
-    outboardSide(ship: Target): 1 | -1 {
+    outboardSide(ship: Ship): 1 | -1 {
         return ship === this.wing ? this.wingSide : this.wingSide === 1 ? -1 : 1;
     }
 
     // A member fired: the grinder's token passes to the other.
     recordShot(ship: Target): void {
         this.lastShooter = ship;
+        this.lastShotAt = ship.scene.time.now;
     }
 
     // Where to point when closing on `losDeg` (the line of sight to the group),
@@ -569,7 +742,14 @@ export class Flight {
     closing(ship: Target, losDeg: number, now: number): { headingDeg: number; speedFactor: number } {
         const orders = this.ordersFor(ship, now);
         const tactic = orders.tactic;
-        if (ship === this.wing && (tactic === 'shooterCover' || orders.silent)) {
+        // An escort never closes on the group: it shoots from its station
+        // (own track, or the player's on the link) and the player decides how
+        // near the fight goes.
+        // (The stalker's wing is the exception: it goes out to its own side and in,
+        // silent, while the lead that is being listened to hangs back.)
+        const stalking = this.leadArchetype === 'stalker' && tactic === 'shooterCover' && orders.silent;
+        if (ship === this.wing && !stalking && !(tactic === 'feint' && this.feintDrawn(now))
+            && (tactic === 'shooterCover' || orders.silent || this.humanLead)) {
             const guidance = this.guidance(ship);
             return { headingDeg: guidance.headingDeg, speedFactor: guidance.speedFactor };
         }
@@ -579,9 +759,19 @@ export class Flight {
         // A flight working a group holds off it: the point is pressure, not a
         // collision, and a hull rammed into the target is a hull lost.
         const standingOff = Phaser.Math.Distance.Between(ship.x, ship.y, group.pos.x, group.pos.y)
-            < tacticSettings.STANDOFF_PX;
+            < (tactic === 'grinder' && this.leadArchetype === 'grinder'
+                ? planSettings.GRIND_STANDOFF_PX : tacticSettings.STANDOFF_PX);
         const speedFactor = standingOff ? 0 : 1;
-        if (tactic === 'shooterCover') return { headingDeg: losDeg, speedFactor };
+        if (tactic === 'shooterCover' && !stalking) {
+            const hangBack = this.leadArchetype === 'stalker' ? planSettings.STALK_LEAD_SPEED : 1;
+            return { headingDeg: losDeg, speedFactor: speedFactor * hangBack };
+        }
+        if (tactic === 'feint') {
+            // The wing flies straight on when the lead breaks away from it.
+            const breakDeg = ship !== this.wing && this.feintDrawn(now)
+                ? this.outboardSide(this.lead) * planSettings.FEINT_BREAK_DEG : 0;
+            return { headingDeg: losDeg + breakDeg, speedFactor };
+        }
 
         const centreX = (this.lead.x + this.wing.x) / 2;
         const centreY = (this.lead.y + this.wing.y) / 2;
@@ -606,7 +796,7 @@ export class Flight {
     private onCollisionCourse(wing: Target, gapPx: number): boolean {
         const { PREDICT_CLEAR_PX, PREDICT_HORIZON_FRAMES, PREDICT_RANGE_PX } = formationSettings;
         if (gapPx > PREDICT_RANGE_PX) return false;
-        const velocity = (ship: Target): Vector2 => {
+        const velocity = (ship: Ship): Vector2 => {
             const rad = Phaser.Math.DegToRad(ship.angle);
             return { x: Math.cos(rad) * ship.getSpeed(), y: Math.sin(rad) * ship.getSpeed() };
         };
@@ -640,7 +830,7 @@ export class Flight {
 
     private swapSidesIfNeeded(wing: Target): void {
         const now = wing.scene.time.now;
-        if (this.tactic === 'bracket' || this.tactic === 'shooterCover' || now - this.swappedAt < formationSettings.SWAP_COOLDOWN_MS) return;
+        if (this.isOpener(this.tactic) || now - this.swappedAt < formationSettings.SWAP_COOLDOWN_MS) return;
         const headingRad = Phaser.Math.DegToRad(this.lead.angle);
         // The lead's right-hand unit vector (screen y points down).
         const acrossPx = (wing.x - this.lead.x) * -Math.sin(headingRad) + (wing.y - this.lead.y) * Math.cos(headingRad);

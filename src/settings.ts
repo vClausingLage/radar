@@ -1,3 +1,5 @@
+import type { Archetype, Difficulty, RwrResponse, TrackWork } from './controller/pilot';
+
 // PERFORMANCE PROFILING
 // Enable profiling by setting DEBUG_PERFORMANCE in src/performance/profiler.ts
 // When enabled, logs system timing metrics every 60 frames
@@ -145,6 +147,20 @@ export const landingSettings = {
     REVERSE_SPEED: 0.04,
 }
 
+// FRAGMENTATION DAMAGE (physics/blast.ts) — off unless a scenario turns it on
+// (Game.fragDamage()); everywhere else a hit is a kill. Damage is a share of a
+// hull's integrity (1 = whole). Only the fragmentation warheads (VIM-220, VIM-90)
+// chip; the VIM-177's high explosive still kills on contact.
+export const fragSettings = {
+    BLAST_RADIUS_PX: 60,
+    BLAST_MAX_DAMAGE: 0.5,       // at the hull's skin, falling to 0 at the radius
+    FUZE_RANGE_PX: 25,           // closest approach inside this sets the round off
+    DIRECT_HIT_DAMAGE: 0.6,      // a warship takes two
+    CARGO_DIRECT_HIT_DAMAGE: 1,  // a hauler has no armour to take one
+    CRIPPLED_BELOW: 0.7,         // integrity under which a ship limps and breaks off
+    CRIPPLED_THROTTLE: 1 / 3,
+}
+
 // TARGETS
 export const targetShipSettings = {
     LOADOUT: {
@@ -159,12 +175,138 @@ export const targetShipSettings = {
     },
     TURN_RATE_CRUISER: 0.3,  // degrees per frame (at 60fps = 18°/sec)
     TURN_RATE_CARGO: 0.15,   // degrees per frame (at 60fps = 9°/sec)
-    // Who makes a cruiser's tactical calls unless a scenario says otherwise:
-    // Jev (DEV builds only, via the /api/jev proxy) or the scripted doctrine.
-    // Jev is only asked once a fight is on (JevTactician.isFight), so a
-    // patrolling cruiser costs no requests. 'scripted' takes every cruiser
-    // off the network at once.
-    CRUISER_BRAIN: 'jev' as 'scripted' | 'jev',
+}
+
+
+// PILOTS — who sits in an AI cockpit (controller/aiUnitController.ts,
+// controller/pilot.ts, decision_tree.md "Archetypes"). Doctrine and reaction
+// times only: no archetype or difficulty flies faster, sees further or carries
+// more than another - the simulation stays the referee.
+
+// A per-ship timing band: each ship draws one multiplier uniformly from
+// centre x (1 +- spread) when it is built (from an RNG seeded by its id, so a
+// scene replays) and keeps it. Tight for a pilot who is the same every time,
+// wide for one who is not - the tell a player would otherwise learn once and
+// count down to the red spike.
+export type TimingBand = { centre: number; spread: number };
+
+export type ArchetypeDoctrine = {
+    // The two-way word the beam-or-run evade carries
+    // (TacticalPicture.personality); derived from the doctrine, not drawn.
+    personality: 'aggressive' | 'defensive';
+    // Multiplies the controller's base timings: STT lock delay, shot cooldown,
+    // crank length, skate length, the silent part of a hunt. The base figures
+    // are today's constants, so a band centred on 1 keeps them.
+    timing: TimingBand;
+    // Delay (ms) between hearing a lock warning and acting on it, and between a
+    // TWS firing solution forming and the VIM-220 leaving: drawn per ship.
+    reactionMs: [number, number];
+    commitMs: [number, number];
+    // Jitter on each shot and chaff decision (fraction of the interval).
+    shotJitter: number;
+    // Keeps the jammer running on the approach (its strobe is the tell, and it
+    // wants to rewrite the target's sweep into a false track, so a TWS shot
+    // flies to the wrong place); the hunter and the gambler. The others hold it
+    // for their own defence.
+    jamOnApproach: boolean;
+    // Chaff clouds kept back from elective drops (after a shot, against a
+    // seeker still searching) so the lock defence has one: scaled by caution.
+    chaffReserve: number;
+    // Spends chaff freely: any seeker strobe at any range, reserve ignored.
+    chaffEager: boolean;
+    // Throttle (fraction of cruise) when the transmitter is silent: the plume's
+    // heat scales with it (Ship.irIntensityToward), so a cold approach is a
+    // dimmer one to a passive sensor.
+    coldThrottle: number;
+    // Breaks off a crank with a hard turn across the target's beam (C.4).
+    feints: boolean;
+    // Listens on patrol, and with cover at hand waits in it, in EMCON, for one
+    // shot (B.4).
+    ambushes: boolean;
+    // A radar heard but not held, and a track held outside reach (pilot.ts).
+    rwrResponse: RwrResponse;
+    trackWork: TrackWork;
+};
+
+export const archetypeSettings: Record<Archetype, ArchetypeDoctrine> = {
+    hunter: {
+        personality: 'aggressive', timing: { centre: 1, spread: 0.08 },
+        reactionMs: [80, 220], commitMs: [0, 100], shotJitter: 0.08,
+        jamOnApproach: true, chaffReserve: 1, chaffEager: false, coldThrottle: 1,
+        feints: false, ambushes: false, rwrResponse: 'chase', trackWork: 'press',
+    },
+    stalker: {
+        personality: 'defensive', timing: { centre: 1.1, spread: 0.15 },
+        reactionMs: [250, 550], commitMs: [0, 300], shotJitter: 0.1,
+        jamOnApproach: false, chaffReserve: 2, chaffEager: false, coldThrottle: 1 / 3,
+        feints: false, ambushes: true, rwrResponse: 'ambush', trackWork: 'stalk',
+    },
+    gambler: {
+        // Its trigger is the widest-spread of the four but capped at 0.6 s: between
+        // equal ships the first VIM-220 at ~440 px usually decides it, so a 1.5 s
+        // hesitation was a handicap rather than a personality. It jams on the
+        // approach like the hunter: without a false track in the target's sweep
+        // a loud, chaff-hungry pilot that loses the detection race has nothing
+        // left when the seeker comes (duels: -0.35 -> -0.03 in open space).
+        personality: 'aggressive', timing: { centre: 1, spread: 0.35 },
+        reactionMs: [80, 900], commitMs: [0, 600], shotJitter: 0.25,
+        jamOnApproach: true, chaffReserve: 0, chaffEager: true, coldThrottle: 1,
+        feints: true, ambushes: false, rwrResponse: 'cross', trackWork: 'flank',
+    },
+    grinder: {
+        personality: 'defensive', timing: { centre: 1, spread: 0.12 },
+        reactionMs: [250, 600], commitMs: [400, 1000], shotJitter: 0.1,
+        jamOnApproach: false, chaffReserve: 2, chaffEager: false, coldThrottle: 2 / 3,
+        feints: false, ambushes: false, rwrResponse: 'hold', trackWork: 'hold',
+    },
+};
+
+// DIFFICULTY — shifts the mix of pilots and how fast they react, never the
+// physics. A scene hands every ship the same level (Game.difficulty).
+export type DifficultyLevel = {
+    // Multiplies the archetype's timing band (lock delay, cooldown, crank...).
+    timingScale: number;
+    // Multiplies reactionMs / commitMs: how long a pilot sits on a warning.
+    reactionScale: number;
+    // Share of a weapon's reach the pilot commits a shot at (1 = all of it).
+    commitRangeFraction: number;
+    // Clouds a pilot will spend in one fight, and whether it flies its jammer.
+    chaffCap: number;
+    jammer: boolean;
+    // Relative weight of each archetype in a scene's population.
+    mix: Record<Archetype, number>;
+};
+
+export const difficultySettings: Record<Difficulty, DifficultyLevel> = {
+    rookie: {
+        timingScale: 1.3, reactionScale: 1.6, commitRangeFraction: 0.75, chaffCap: 2, jammer: false,
+        mix: { hunter: 0.1, stalker: 0, gambler: 0.3, grinder: 0.6 },
+    },
+    regular: {
+        timingScale: 1, reactionScale: 1, commitRangeFraction: 1, chaffCap: 5, jammer: true,
+        mix: { hunter: 0.35, stalker: 0.15, gambler: 0.2, grinder: 0.3 },
+    },
+    veteran: {
+        timingScale: 0.8, reactionScale: 0.6, commitRangeFraction: 1, chaffCap: 5, jammer: true,
+        mix: { hunter: 0.3, stalker: 0.3, gambler: 0.15, grinder: 0.25 },
+    },
+};
+
+// RUBBER BAND — each win (loss) of a session shortens (lengthens) the pilots'
+// reaction and commit delays by STEP, at most MAX_STREAK steps.
+export const rubberBandSettings = { STEP: 0.08, MAX_STREAK: 3 };
+
+// The archetype a scene gives its next ship: `roll` in [0, 1) is the scene's
+// own draw (it owns the seed), walked down the difficulty's mix.
+export function archetypeForRoll(difficulty: Difficulty, roll: number): Archetype {
+    const mix = difficultySettings[difficulty].mix;
+    const order = Object.keys(mix) as Archetype[];
+    let rest = roll * order.reduce((sum, a) => sum + mix[a], 0);
+    for (const archetype of order) {
+        rest -= mix[archetype];
+        if (rest < 0) return archetype;
+    }
+    return order[order.length - 1];
 }
 
 

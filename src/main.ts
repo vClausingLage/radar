@@ -6,6 +6,11 @@ import Level1 from "./scenes/level1";
 import Level2 from "./scenes/level2";
 import Level3 from "./scenes/level3";
 import OneOnOne from "./scenes/oneOnOne";
+import Blind from "./scenes/blind";
+import Escort from "./scenes/escort";
+import Scree from "./scenes/scree";
+import TheDoor from "./scenes/theDoor";
+import Phantom from "./scenes/phantom";
 
 const debugConfig = import.meta.env.DEV ? {
   showBody: true,
@@ -23,7 +28,7 @@ const debugConfig = import.meta.env.DEV ? {
 
 const config = {
   type: Phaser.AUTO,
-  scene: [StartMenu, MenuBackdrop, Game, Level1, Level2, Level3, OneOnOne],
+  scene: [StartMenu, MenuBackdrop, Game, Level1, Level2, Level3, OneOnOne, Blind, Escort, Scree, TheDoor, Phantom],
   scale: {
     mode: Phaser.Scale.FIT,
     autoCenter: Phaser.Scale.CENTER_BOTH,

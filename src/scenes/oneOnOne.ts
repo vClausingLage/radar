@@ -25,6 +25,7 @@ export default class OneOnOne extends Game {
             y: this.world.height / 2,
             direction: 180,
             speed: .1,
+            ...this.escalate(),
         });
         this.targets.push(...flight.members());
     }

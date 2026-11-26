@@ -29,7 +29,26 @@ export const RWR_SEEKER_KEY_PREFIX = 'missile-';
 //                        itself emits nothing — this is the only trace of it,
 //                        and it points at the shooter.
 //   'vim220-seeker'      a VIM-220's own active seeker, at the missile itself
-export type EmitterSignature = 'ship-radar' | 'vim177-illuminator' | 'vim220-seeker';
+//   'surveillance-radar' a fixed early-warning dish: long pulses, one look per
+//                        antenna revolution. Never carries a weapon.
+//   'transport-radar'    a hauler's navigation set
+export type EmitterSignature =
+  'ship-radar' | 'surveillance-radar' | 'transport-radar' | 'vim177-illuminator' | 'vim220-seeker';
+
+// What the threat library says a platform radar is mounted on.
+export type EmitterKind = 'fighter' | 'surveillance' | 'transport';
+const EMITTER_KINDS: Partial<Record<EmitterSignature, EmitterKind>> = {
+  'surveillance-radar': 'surveillance',
+  'transport-radar': 'transport',
+};
+
+// Frames of one beam pass are one paint; a gap longer than this starts the next.
+const PAINT_GAP_MS = 200;
+// Paints older than this say nothing about the scan running now, and the revisit
+// interval needs this many of them.
+const PAINT_MEMORY_MS = 8000;
+const PAINTS_NEEDED = 4;
+
 
 // The threat library: signatures that mean a missile is guiding on us, and the
 // number the scope shows for each.
@@ -57,10 +76,24 @@ export type RwrContact = {
   // ('7', '22') when its signature is a missile guiding on us, else unset —
   // a ship's radar.
   missile?: string;
+  // Which emitter this is (the pulse train the receiver has sorted it to), and
+  // what its signature says it is mounted on.
+  key: string;
+  kind: EmitterKind;
+  // Mean time between main-beam paints (ms), once enough have been heard: the
+  // emitter's revisit rate. A search scan narrowed to track-while-scan comes
+  // round more often, and that is all the warning a TWS shot ever gives.
+  revisitMs?: number;
 };
+
+function platformRank(contact: RwrContact): number {
+  if (contact.isLocked) return 2;
+  return contact.kind === 'surveillance' ? 0 : 1;
+}
 
 export class RwrReceiver {
   private contacts: Map<string, RwrContact> = new Map();
+  private paints: Map<string, { starts: number[]; litAt: number }> = new Map();
   // Supplied by a radar that shares a flight datalink: does an emitter heard
   // on this bearing correspond to a wingman? An RWR measures only bearing, so
   // that is all the question can be.
@@ -74,7 +107,9 @@ export class RwrReceiver {
   // bearing. `key` uniquely identifies the emitter (e.g. entity id or
   // missile id as a string) so contacts can be deduplicated; `isJammer`
   // marks a jamming strobe (registerJammingStrobes in systems/radar.ts);
-  // `signature` is what the pulse train measures as (see EmitterSignature).
+  // `signature` is what the pulse train measures as (see EmitterSignature);
+  // `mainBeam` is false for a sidelobe leak, which is far fainter than the beam
+  // coming past and so is not counted as a paint.
   receive(
     key: string,
     bearingDeg: number,
@@ -82,6 +117,7 @@ export class RwrReceiver {
     now: number,
     isJammer = false,
     signature: EmitterSignature = 'ship-radar',
+    mainBeam = true,
   ): void {
     // A lock is never a friend's: a flight's fire control cannot lock a
     // datalinked wingman (displayedTracks excludes them), so a lock on us is an
@@ -90,7 +126,25 @@ export class RwrReceiver {
     // the wingman. A missile seeker is never a friend either.
     const friendly = !isLocked && !key.startsWith(RWR_SEEKER_KEY_PREFIX) && (this.friendFilter?.(bearingDeg) ?? false);
     const missile = MISSILE_THREATS[signature];
-    this.contacts.set(key, { bearingDeg, isLocked, isJammer, lastSeenAt: now, friendly, missile });
+    if (mainBeam && !isLocked && !isJammer) this.notePaint(key, now);
+    this.contacts.set(key, {
+      bearingDeg, isLocked, isJammer, lastSeenAt: now, friendly, missile,
+      key, kind: EMITTER_KINDS[signature] ?? 'fighter', revisitMs: this.revisitMs(key, now),
+    });
+  }
+
+  private notePaint(key: string, now: number): void {
+    const paint = this.paints.get(key) ?? { starts: [], litAt: -Infinity };
+    if (now - paint.litAt > PAINT_GAP_MS) paint.starts.push(now);
+    paint.litAt = now;
+    paint.starts = paint.starts.filter(at => now - at <= PAINT_MEMORY_MS);
+    this.paints.set(key, paint);
+  }
+
+  private revisitMs(key: string, now: number): number | undefined {
+    const starts = this.paints.get(key)?.starts.filter(at => now - at <= PAINT_MEMORY_MS) ?? [];
+    if (starts.length < PAINTS_NEEDED) return undefined;
+    return (starts[starts.length - 1] - starts[0]) / (starts.length - 1);
   }
 
   // Purge contacts whose signal has not been refreshed within the TTL.
@@ -98,6 +152,7 @@ export class RwrReceiver {
     for (const [key, contact] of this.contacts) {
       if (now - contact.lastSeenAt > RWR_CONTACT_TTL_MS) {
         this.contacts.delete(key);
+        this.paints.delete(key);
       }
     }
   }
@@ -120,14 +175,15 @@ export class RwrReceiver {
     return Array.from(this.contacts.entries()).filter(([, c]) => !c.friendly).map(([k]) => k);
   }
 
-  // The loudest platform — a ship radar, not a missile seeker — locked first.
+  // The platform that matters most — a radar, not a missile seeker — locked
+  // first, and a surveillance dish only when nothing that can shoot is heard.
   // A seeker's bearing points at the weapon, which is something to defend
   // against, never something to fly toward; a platform is worth hunting.
   getPlatformContact(): RwrContact | null {
     let best: RwrContact | null = null;
     for (const [key, contact] of this.contacts) {
       if (key.startsWith(RWR_SEEKER_KEY_PREFIX) || contact.friendly) continue;
-      if (!best || (contact.isLocked && !best.isLocked)) best = contact;
+      if (!best || platformRank(contact) > platformRank(best)) best = contact;
     }
     return best;
   }
