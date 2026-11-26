@@ -20,7 +20,7 @@ import {
   echoHorizonPx,
   emissionSignal,
   gasTransmission,
-  isDetected,
+  isIntercepted,
   radialSpeed,
   returnSignal,
   specularFactor,
@@ -417,7 +417,7 @@ export class MissileRadar {
   private isHeardBy(pos: Vector2, t: GuidanceTarget, gasVolumes: GasVolume[]): boolean {
     const range = Phaser.Math.Distance.Between(pos.x, pos.y, t.x, t.y);
     const transmission = gasTransmission(pos, { x: t.x, y: t.y }, gasVolumes);
-    return isDetected(emissionSignal(range, this.range, transmission));
+    return isIntercepted(emissionSignal(range, this.range, transmission));
   }
 
   // Whatever the forward search cone sees is what the seeker acquires.

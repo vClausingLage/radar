@@ -33,6 +33,13 @@ import {
  * free of game objects (a target is a polygon, gas is a capsule) so a seeker
  * can use it without dragging the ship radar in behind it.
  *
+ * IMPORTANT: the 700 px range on the scope is not the reach of the radar. It
+ * only limits what is shown (and shot at), to cut down the chance of an older
+ * signal being turned into a track. A warning receiver hears the pulse well
+ * outside it, because it needs the one-way trip only, even when the radar
+ * holds no track since the echo is too weak to make it back. See
+ * RADAR_DEFAULT_RANGE_PX in radarGameSettings.ts.
+ *
  * A radar's rated range (RADAR_DEFAULT_RANGE_PX) is a display setting — how
  * far out the scope draws its cone and its contacts. It is not where the pulse
  * stops. Everything here is a *signal ratio* normalised so that 1 is the least
@@ -292,6 +299,16 @@ export function radialSpeed(
 // Roll for one detection at this signal strength.
 export function isDetected(signal: number): boolean {
     return Math.random() < detectionProbability(signal);
+}
+
+// Whether a warning receiver intercepts a passage of a beam. Unlike a radar
+// picking a faint, fluctuating echo out of noise (detectionProbability), the
+// RWR hears the transmitter itself: a steady one-way signal, many pulses to
+// the passage. So its threshold is sharp, with no dice: nothing below the
+// noise floor, every passage above it. A missed passage would also corrupt
+// the revisit timing the receiver tells track-while-scan from search by.
+export function isIntercepted(signal: number): boolean {
+    return signal >= 1;
 }
 
 // How far a detected return's reported position wanders from where it truly

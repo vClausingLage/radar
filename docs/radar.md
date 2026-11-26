@@ -17,6 +17,35 @@ nothing, so they can detect, track and shoot silently.
 
 ---
 
+## The 700 px range is a display limit, not the radar's reach
+
+`RADAR_DEFAULT_RANGE_PX` (700) is how far the scope **shows**. It exists to cut
+down the chance of an older signal (a late echo from an earlier pulse) being
+turned into a track on the picture, which is why real pulse radars limit their
+displayed range too (range ambiguity). The sim does not model late echoes
+themselves; the limit stands in for them.
+
+Energy does not stop at the ring (`data/signalPath.ts`):
+
+| Who | Path | Falls with | Beyond 700 px |
+|---|---|---|---|
+| Target's RWR | one way | range² | **Warns**, out to about 1.69x (~1180 px), with or without a track on the other side |
+| Own radar | out and back | range⁴ | A big hull can still be detected, but is not drawn and cannot be shot at |
+
+So a ship outside your ring can know you are looking at it while you see
+nothing: your pulse reached it, but its echo was too weak to make it back. This
+is intended.
+
+The warning receiver is **one antenna** at the ship's position, not the hull.
+A search beam passing over it is one intercept (one roll per passage, however
+many rays strike the hull); a lock stares and is judged every frame. Its
+threshold is sharp (`signalPath.isIntercepted`): it hears the transmitter's own
+steady pulse train, not a faint fluctuating echo, so below the noise floor it
+hears nothing and above it every passage, with no dice. In clear
+space an RWS sweep is therefore heard out to about 1.69x rated range and not
+beyond; gas pulls that in, and a sidelobe leak is only heard close in (under
+~170 px).
+
 ## Modules
 
 ### `systems/radar.ts` — `Radar`
@@ -162,7 +191,10 @@ at the target:
   with how much gas is actually crossed, clipping a cloud's edge is cheap and
   looking down the length of a band is hopeless — the counter is to change the
   geometry, not to out-power it. Applied to ship *and* terrain returns, so the
-  ground map thins out over gas too.
+  ground map thins out over gas too. A ship or chaff `BeamHit` carries the
+  **one-way** figure (`gasTransmission`), since `returnSignal` does the
+  doubling; only the ground map, which has no energy budget, takes the round
+  trip.
 
 Chaff is not on this list any more: a decoy cloud is *volume clutter*
 (`Radar.reflectorsAlong`, `Radar.chaffCells`). A ray crossing a cloud brings
@@ -356,11 +388,9 @@ A contact does not require standing in the exact instantaneous beam:
 `Radar.illuminateRwr()` also tests ships off to the side at
 `ANTENNA_SIDELOBE_LEVEL` times the beam's gain — real antennas leak in every
 direction, just far more weakly — always as a plain (green) search contact,
-never a lock, and rate-limited to once per sweep leg rather than every frame
-(`detectionProbability`'s floor is never quite zero, so rolling it every frame
-for hundreds of frames would turn a rare sidelobe leak into a near-certainty).
-STT skips this test entirely: staring has no natural once-per-leg cadence to
-gate it on.
+never a lock, and tested once per sweep leg. The leak is weak, so it only
+clears the receiver's floor close in. STT skips this test entirely: staring has
+no natural once-per-leg cadence to gate it on.
 
 ### `modules/flightDatalink.ts` — `FlightDatalink` (PPLI)
 The intra-flight net of a two-ship `Flight`. Each member's terminal publishes its

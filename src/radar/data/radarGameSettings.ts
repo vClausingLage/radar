@@ -8,7 +8,25 @@
 
 // ── Radar core (systems/radar.ts) ───────────────────────────────────────────
 
-// Default ship-radar range in world pixels.
+// Default ship-radar range in world pixels (700). This is the range the scope
+// SHOWS, not how far the pulse travels or how far anything can hear it.
+//
+// Why the scope stops here: it cuts down the chance of an older signal - a
+// late echo arriving after the radar has moved on to its next pulses - being
+// turned into a track on the picture. A real pulse radar limits its displayed
+// range for the same reason (range ambiguity). The sim does not model such
+// late echoes; the limit stands in for it.
+//
+// What it is NOT: a wall for energy. The pulse carries on, and detection is
+// settled by the energy budget in data/signalPath.ts:
+//   - an RWR is warned from well beyond this ring (one-way, range^2, out to
+//     ~1.69x), by a radar that has no track on it because the echo is too weak
+//     to make it back (two-way, range^4). This is intended - never "fix" an
+//     RWR warning from outside the ring;
+//   - a big hull's echo can still be detected past the ring, but it is not
+//     drawn and weapons cannot use it.
+// The same value is also the reference the energy budget is quoted at (a
+// reference hull's echo is exactly at the noise floor here).
 export const RADAR_DEFAULT_RANGE_PX = 700;
 
 // Default sweep width used when an emitter sends a pulse without an explicit
@@ -1047,7 +1065,10 @@ export const decoySettings = {
     // behind the cloud is still lit and still answers — weaker, twice over (out
     // and back) — and it is the contest in the tracking gate between that echo
     // and the cloud's that decides whether a lock walks off onto the chaff.
-    ONE_WAY_TRANSMISSION: 0.8,
+    // At 0.64 about 40 % of a hull's echo gets back through; much above that
+    // the screened hull stays louder than its chaff and a distant STT lock no
+    // longer walks off.
+    ONE_WAY_TRANSMISSION: 0.64,
     // Where a fresh cloud is centred, in px aft of the hull's edge. Chaff
     // blooms at the dispenser, so a new cloud shares the hull's resolution
     // cell — which is what lets it contest a lock at all: an STT range gate

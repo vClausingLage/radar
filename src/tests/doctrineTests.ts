@@ -323,11 +323,13 @@ const plansFly: GameTest[] = ARCHETYPES.map(archetype => ({
     async run(ctx) {
         ctx.player.radar.enterEmcon();
         const flight = ctx.scene.spawnFlight({ x: 500, y: 1000, direction: 0, speed: 0.12, archetype });
-        const drone = ctx.scene.spawnAiShip({ x: 1180, y: 1000, direction: 90, speed: 0, side: 'friendly' });
-        drone.controller?.destroy();
-        drone.controller = undefined;
-        drone.radar.setMode('emcon');
+        // A cargo hull, broadside: loud enough to be found out at range, where
+        // the opening plans are chosen. Found late, close in, every lead but the
+        // grinder takes shooter/cover instead of its own.
+        const drone = ctx.scene.spawnDrone({ bearingDeg: 0, rangePx: 1, facingDeg: 90, hull: 'cargo', side: 'friendly' });
+        drone.setPosition(1180, 1000);
         drone.setCollidesWith(0);
+        ctx.scene.muteFalseAlarms();
         flight.lead.controller?.setRoute([{ x: 1180, y: 1000 }]);
         const rounds = (): number => flight.members().reduce((n, s) => n + (s.body
             ? s.radar.getWeaponLoad('VIM-220') + s.radar.getWeaponLoad('VIM-177') : 0), 0);

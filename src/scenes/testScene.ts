@@ -116,10 +116,22 @@ export class TestScene extends Game {
         direction: number;
         speed: number;
         side?: 'hostile' | 'friendly';
+        // Whose doctrine it flies. Left out, the factory's default.
+        archetype?: Archetype;
     }): Target {
         const ship = this.add.target({ ...opts, type: 'cruiser' });
         this.targets.push(ship);
         return ship;
+    }
+
+    // Turn the thermal false alarms off on every radar now in the scene, for a
+    // test about flying or aiming: one noise spike painted twice is a track the
+    // doctrine chases, and which seed paints it is not what such a test asks
+    // about. The detector still draws its dice, so nothing else shifts. Call
+    // it after the ships are spawned.
+    muteFalseAlarms(): void {
+        const ships = [this.player, ...this.targets];
+        for (const ship of ships) ship?.radar.setFalseAlarmFactor(0);
     }
 
     // Place a two-ship flight at an absolute world position (a formation test

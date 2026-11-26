@@ -37,10 +37,21 @@ type Shot = {
 async function fireVim177(ctx: TestContext, rangePx: number, offNoseDeg = 0): Promise<Shot | null> {
     const radar = ctx.player.radar;
     const boresight = ctx.player.getDirection();
-    const drone = ctx.scene.spawnDrone({ bearingDeg: boresight + offNoseDeg, rangePx, hull: 'cargo' });
-    await ctx.waitUntil(() => radar.getTracks().length > 0, FRAMES_PER_SWEEP * 6);
-    radar.enterStt();
-    const locked = await ctx.waitUntil(() => radar.getSttTrack() !== null, 60);
+    // Broadside, the loudest the hull gets: these tests are about the round, and
+    // a lock that starves at long range would end it for them.
+    const drone = ctx.scene.spawnDrone({
+        bearingDeg: boresight + offNoseDeg, rangePx, hull: 'cargo', facingDeg: boresight + offNoseDeg + 90,
+    });
+    ctx.scene.muteFalseAlarms();
+    // A first lock may be a dud: try until one holds.
+    let locked = false;
+    for (let tries = 0; tries < 6 && !locked; tries++) {
+        await ctx.waitUntil(() => radar.getTracks().length > 0, FRAMES_PER_SWEEP * 6);
+        radar.enterStt();
+        await ctx.waitUntil(() => radar.getSttTrack() !== null, 60);
+        await ctx.frames(30);
+        locked = radar.getSttTrack() !== null;
+    }
     ctx.check('the radar holds an STT lock', locked);
     if (!locked) return null;
 
@@ -71,6 +82,8 @@ async function fireVim177(ctx: TestContext, rangePx: number, offNoseDeg = 0): Pr
 function liveBursts(ctx: TestContext): number {
     return (ctx.player.radar as unknown as { fireControl: { bursts: Set<unknown> } }).fireControl.bursts.size;
 }
+
+const BURST_GONE_MAX_FRAMES = 3000;
 
 // (a) Lock held to the end at a range the motor cannot cover: the round runs
 // out of motor short of the hull, says so at the point it died, and - the lock
@@ -104,7 +117,9 @@ const burnoutIsAnnouncedWhereItDied: GameTest = {
         ctx.check('the drone it never reached is untouched', shot.drone.active);
         ctx.check('a held lock is not a ballistic call', shot.ballistic.length === 0, `${shot.ballistic.length} calls`);
         ctx.check('a burst marks the spot', liveBursts(ctx) > baseline, `${liveBursts(ctx) - baseline} new objects`);
-        await ctx.frames(90);
+        // A tween clears it, and tweens run on wall-clock time: when frames are
+        // fed by hand faster than real time, 90 of them are not long enough.
+        await ctx.waitUntil(() => liveBursts(ctx) === baseline, BURST_GONE_MAX_FRAMES);
         ctx.check('and is destroyed again', liveBursts(ctx) === baseline, `${liveBursts(ctx) - baseline} left`);
         shot.stop();
     },

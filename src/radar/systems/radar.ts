@@ -24,8 +24,8 @@ import {
     chaffCellCrossSection,
     crossSection,
     emissionSignal,
+    isIntercepted,
     gasTransmission,
-    isDetected,
     jammerSignal,
     jammedDetectionProbability,
     radialSpeed,
@@ -169,6 +169,9 @@ export class Radar {
     // sweep: its rolled offset and its range from us, so the energy contest
     // (does the burst out-shout the echo we actually caught?) can be judged at
     // sweepComplete with the sweep's real signal in hand. Cleared after use.
+    // The listeners whose warning-receiver antenna the search beam is resting
+    // on, so one passage of the beam over an antenna is judged once.
+    private beamOnAntenna = new Set<Entity['id']>();
     private sweepJamming: { error: JammerError; range: number; bearingDeg: number } | null = null;
 
     public eventEmitter = new RadarEventEmitter();
@@ -994,7 +997,7 @@ export class Radar {
         // a (non-locked) RWR contact — shown as a green diamond on its RWR.
         // The off-beam sidelobe test only runs on sweepComplete (see
         // illuminateRwr) — once per leg, not once per frame.
-        this.illuminateRwr(targets, [pulse.line], ownerPos, false, gasVolumes, scanGain, sweepComplete, pulseDirection, RADAR_BEAM_WIDTH_DEG);
+        this.illuminateRwr(targets, ownerPos, false, gasVolumes, scanGain, sweepComplete, pulseDirection, RADAR_BEAM_WIDTH_DEG);
         this.registerJammingStrobes(targets, ownerPos);
 
         // If an enemy jammer paints us this frame, remember its spoof error
@@ -1319,7 +1322,7 @@ export class Radar {
         // roll on — left off here rather than rolled every frame (see
         // illuminateRwr); a ship not the lock's target still gets the plain
         // main-beam test whenever the beam happens to cross it.
-        this.illuminateRwr(targets, beamLines, ownerPos, true, gasVolumes, sttGain, false, lockDir, beamWidth);
+        this.illuminateRwr(targets, ownerPos, true, gasVolumes, sttGain, false, lockDir, beamWidth);
         this.registerJammingStrobes(targets, ownerPos);
 
         // The narrow STT beam concentrates the same energy onto a smaller
@@ -1482,8 +1485,6 @@ export class Radar {
 
     // Notify every ship the beam touches that it is being illuminated, so its
     // RWR registers a contact: unlocked (green, search) or locked (red, STT).
-    // A beam sampled by several rays still illuminates each ship once.
-    //
     // Being warned is a one-way problem: the receiver only has to hear the
     // pulse, where a return has to survive the trip out and back again. So a
     // ship is warned from ranges at which this radar has no hope of tracking
@@ -1491,29 +1492,19 @@ export class Radar {
     // are being looked at. Gas on the path costs the pulse energy once here,
     // not twice: nothing is coming back through it.
     //
-    // The gain a listener hears: a hull the beam is actually resting on
-    // (the pulse ray crosses it — the crossing point sits on the boresight
-    // ray) hears the beam's full gain; a hull wholly off the beam hears the
-    // amplitude pattern at its own bearing off the beam centre — the skirt
-    // just off the main lobe, decaying smoothly down to the flat sidelobe
-    // floor. This replaces the old binary in-beam/sidelobe split: being just
-    // off the instantaneous beam now sounds nearly as loud as being under
-    // it, which is what a real antenna's main-lobe skirt does, while far-off
-    // listeners still only catch the sidelobe leak.
+    // Each listener hears through one antenna, at its position. A search beam
+    // passing over it is judged once per passage, a lock's stare every frame,
+    // and either way the signal either clears the warning receiver's floor or
+    // does not (signalPath.isIntercepted).
     //
-    // `testSidelobes` gates that off-beam test to once per sweep leg
-    // (the caller passes it true only on sweepComplete) rather than every
-    // frame. It has to be rate-limited somehow: detectionProbability's floor
-    // is RADAR_PFA, never truly zero, so a channel re-rolled every single
-    // frame for hundreds of frames running will eventually cross it no matter
-    // how weak the real signal is — exactly the false-alarm mechanic working
-    // as intended, just aimed at one specific ship every frame instead of at
-    // a random cell a few times a sweep. Once per sweep leg keeps the
-    // sidelobe roll at the same cadence a real search radar would actually
-    // offer a listener, in main beam or not.
+    // A listener under the beam hears its full gain; one off it hears the
+    // amplitude pattern at its own bearing off the beam centre - the skirt just
+    // off the main lobe, decaying down to the flat sidelobe floor, which only
+    // clears the receiver's floor close in. `testSidelobes` gates that off-beam
+    // test to once per sweep leg (the caller passes it true only on
+    // sweepComplete) rather than every frame.
     private illuminateRwr(
         targets: Entity[],
-        lines: Phaser.Geom.Line[],
         ownerPos: { x: number; y: number },
         isLocked: boolean,
         gasVolumes: GasVolume[],
@@ -1525,29 +1516,35 @@ export class Radar {
         const now = this.scene.time.now;
         for (const entity of targets) {
             if (!this.hasRadar(entity)) continue;
-            const polygon = this.raycaster.getBodyPolygons(entity);
-            const inMainBeam = lines.some(line => Phaser.Geom.Intersects.GetLineToPolygon(line, polygon));
-            if (!inMainBeam && !testSidelobes) continue;
-
             const epos = entity.getPosition();
             const range = Phaser.Math.Distance.Between(ownerPos.x, ownerPos.y, epos.x, epos.y);
-            let gain = mainGain;
-            if (!inMainBeam) {
-                // Off the beam: the listener catches the pattern's skirt at
-                // its own bearing off the beam centre — near the lobe nearly
-                // full, far out only the sidelobe floor.
-                const bearingToDeg = Phaser.Math.RadToDeg(
-                    Math.atan2(epos.y - ownerPos.y, epos.x - ownerPos.x),
-                );
-                gain = mainGain * beamPattern(
-                    Math.abs(Phaser.Math.Angle.WrapDegrees(bearingToDeg - beamCentreDeg)),
-                    beamWidthDeg,
-                );
-            }
+            // The listener hears through an antenna, not through its hull: what
+            // counts is whether the beam covers that one point. A big ship is a
+            // bigger reflector but no better a warning receiver.
+            const offAxisDeg = Math.abs(Phaser.Math.Angle.WrapDegrees(Phaser.Math.RadToDeg(
+                Math.atan2(epos.y - ownerPos.y, epos.x - ownerPos.x),
+            ) - beamCentreDeg));
+            const inMainBeam = offAxisDeg <= beamWidthDeg / 2;
+
+            // A search beam covers the antenna for several frames of one
+            // passage, and that passage is one intercept, not one per frame. A
+            // lock stares: it is a continuous pulse train, judged every frame.
+            const sameAsLastFrame = !isLocked && inMainBeam && this.beamOnAntenna.has(entity.id);
+            if (inMainBeam) this.beamOnAntenna.add(entity.id);
+            else this.beamOnAntenna.delete(entity.id);
+
+            if (sameAsLastFrame || (!inMainBeam && !testSidelobes)) continue;
+            // The pulse is not followed past the signal horizon.
+            if (range > this.emitter.getReach()) continue;
+
+            // Off the beam, the listener catches the pattern's skirt at its own
+            // bearing off the beam centre — near the lobe nearly full, far out
+            // only the sidelobe floor.
+            const gain = inMainBeam ? mainGain : mainGain * beamPattern(offAxisDeg, beamWidthDeg);
             // Gas on the path costs the pulse energy once here, not twice:
             // nothing is coming back through it.
             const transmission = gasTransmission(ownerPos, epos, gasVolumes);
-            if (!isDetected(emissionSignal(range, this.range, transmission, gain))) {
+            if (!isIntercepted(emissionSignal(range, this.range, transmission, gain))) {
                 continue;
             }
 
@@ -1679,8 +1676,10 @@ export class Radar {
             return { terrain: { point: terrainHit.point, normal: terrainHit.normal }, chaff: null, ship: null };
         }
 
+        // One way only: returnSignal pays the medium out and back itself, for
+        // gas and chaff alike.
         const gas = (point: { x: number; y: number }): number =>
-            this.receiver.gasRoundTrip(ownerPos, point, gasVolumes);
+            gasTransmission(ownerPos, point, gasVolumes);
         // The cloud answers only where the ray reaches it before any hull or
         // rock stops the ray, and only up to where the ray stops.
         const chaffLit = cloud !== null && cloudDistSq < shipDistSq && cloudDistSq < terrainDistSq;
@@ -1695,7 +1694,7 @@ export class Radar {
 
         // A hull the ray reaches through the cloud pays for both crossings.
         const shipVisible = shipHit !== null && shipDistSq < terrainDistSq;
-        const throughChaff = chaffLit ? decoySettings.ONE_WAY_TRANSMISSION ** 2 : 1;
+        const throughChaff = chaffLit ? decoySettings.ONE_WAY_TRANSMISSION : 1;
         const ship: BeamHit | null = shipVisible && shipHit
             ? {
                 point: shipHit.point,

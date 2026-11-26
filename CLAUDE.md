@@ -142,7 +142,7 @@ TO_DO.md, decision_tree.md, cowork.md   Roadmap, AI behaviour spec, design inten
    in STT the range gate (`STT_RANGE_GATE_PX`) and the tracker's energy gate
    follow the louder one, so chaff walks a distant lock off the hull and
    burns through close in. Gas is priced into the hit's energy
-   (`Receiver.gasRoundTrip`). Every hit carries its `radialSpeed`; where the
+   (one-way `gasTransmission`; `returnSignal` doubles it). Every hit carries its `radialSpeed`; where the
    clutter map holds clutter the search modes' Doppler notch
    (`CfarDetector.notchGain`) takes a beaming hull down with the clutter.
    An enemy `Jammer` covering us rewrites the whole
@@ -174,6 +174,12 @@ getDirection) drives it — ships and the fixed `DishRadarStation` (dome mode).
 Only the player's radar gets renderers; AI and dome radars track silently.
 
 ### Range is two different things — don't conflate them
+
+**An RWR warning from outside the 700 px ring is correct behaviour.** The ring
+only limits what is shown, to cut down the chance of an older signal (a late
+echo from an earlier pulse) being turned into a track; it is not where energy
+stops. The target hears the pulse one-way even when the echo is too weak to
+make it back and no track forms.
 
 `RADAR_DEFAULT_RANGE_PX` (700) is the **display** range: the cone, ring and
 contacts the interface draws, and the range the energy budget is quoted at. It

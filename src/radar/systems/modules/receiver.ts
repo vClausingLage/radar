@@ -21,11 +21,9 @@ import {
 export class Receiver {
   // Fraction of the pulse's energy that survives the round trip through any gas
   // on this path — out and back, so the one-way transmission counts twice.
-  // Handed to processHits as part of the hit, where it goes into the same energy
-  // budget as range and cross-section: gas does not block a contact, it costs
-  // the return signal strength, and a close enough (or big enough) contact still
-  // has the energy to spare.
-  gasRoundTrip(
+  // Only for isAbsorbedByGas: a BeamHit carries the one-way figure, because
+  // returnSignal does the squaring inside the energy budget.
+  private gasRoundTrip(
     from: { x: number; y: number },
     to: { x: number; y: number },
     gasVolumes: GasVolume[],

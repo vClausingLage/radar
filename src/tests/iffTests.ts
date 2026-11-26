@@ -192,14 +192,22 @@ const mergedTrackReadsFriendly: GameTest = {
         const mid = { x: (foe.x + friend.x) / 2, y: (foe.y + friend.y) / 2 };
         const tracked = await ctx.waitUntil(() => Boolean(trackNear(ctx, mid)), FRAMES_PER_SWEEP * 10);
         ctx.check('the radar holds a track on the pair', tracked);
-        const onPair = ctx.player.radar.getTracks().filter(t =>
-            Phaser.Math.Distance.Between(t.pos.x, t.pos.y, mid.x, mid.y) < 120);
-        ctx.check('it is one track, not two', onPair.length === 1, `${onPair.length} tracks near the pair`);
+        // Two long hulls can throw a second, faint plot now and then, which
+        // lives and dies as a tentative track: the claim is about the
+        // confirmed picture.
+        const confirmed = () => ctx.player.radar.getTracks().filter(t => t.confidence >= 0.5
+            && Phaser.Math.Distance.Between(t.pos.x, t.pos.y, mid.x, mid.y) < 120);
+        const single = await ctx.waitUntil(() => confirmed().length === 1, FRAMES_PER_SWEEP * 40);
+        ctx.check('it is one confirmed track, not two', single, `${confirmed().length} confirmed tracks near the pair`);
 
+        // One reply goes to one track. Should a second plot of the same pair be
+        // up, the answer lands on either: whichever it is, a track sitting on
+        // the hostile hull now reads friendly.
         pressI(ctx);
-        const track = trackNear(ctx, mid);
-        ctx.check('the merged track reads friendly - the trap',
-            track !== undefined && iffStateOf(track) === 'friendly', track ? iffStateOf(track) : 'no track');
+        const onFoe = ctx.player.radar.getTracks().filter(t =>
+            Phaser.Math.Distance.Between(t.pos.x, t.pos.y, foe.x, foe.y) < TRACK_ON_HULL_PX);
+        ctx.check('the merged track reads friendly - the trap', onFoe.some(t => iffStateOf(t) === 'friendly'),
+            onFoe.map(t => iffStateOf(t)).join(', ') || 'no track');
         ctx.check('the hostile hull really is hostile', foe.iffCode === 1 && friend.iffCode === 0);
     },
 };
@@ -302,8 +310,11 @@ const aiNeverFiresOnFriendlyReply: GameTest = {
 async function flyTwoEnemies(ctx: TestContext, iffOn: boolean): Promise<{ shotsAtEachOther: number; shotsAtAnything: number }> {
     ctx.player.radar.enterEmcon();
     ctx.scene.iffEnabled = iffOn;
-    const a = ctx.scene.spawnAiShip({ x: 1200, y: 1100, direction: 0, speed: 0.1 });
-    const b = ctx.scene.spawnAiShip({ x: 1700, y: 1100, direction: 180, speed: 0.1 });
+    // Two hunters, who chase a warning. Left to the dice, half the ships are
+    // grinders, who sit dark on one: two of them wait each other out for longer
+    // than this watches.
+    const a = ctx.scene.spawnAiShip({ x: 1200, y: 1100, direction: 0, speed: 0.1, archetype: 'hunter' });
+    const b = ctx.scene.spawnAiShip({ x: 1700, y: 1100, direction: 180, speed: 0.1, archetype: 'hunter' });
     // A shot counts as at the other ship when the track it was launched on -
     // by the shooter's own track number - lies on that ship. (A thermal false
     // alarm can draw a shot of its own anywhere; that is not what is measured.)

@@ -3,12 +3,14 @@ import Phaser from "phaser";
 // A reflection the beam found, before the receiver has decided whether there
 // was enough energy in it to count as a return. It carries what the signal
 // budget needs beyond the geometry: how much hull was presented to the beam,
-// and how much of the pulse survived the medium on the way there and back.
+// and how much of the pulse survives a crossing of the medium in between.
 export type BeamHit = {
   point: Phaser.Math.Vector2;
   // Hull cross-section relative to the reference hull (see data/signalPath.ts).
   crossSection: number;
-  // Round-trip transmission through gas (and chaff) on this path; 1 in clear space.
+  // ONE-WAY transmission through gas (and chaff) on this path; 1 in clear space.
+  // returnSignal squares it for the trip out and back — never hand it a figure
+  // that already has.
   transmission: number;
   // The reflector's own velocity along the line of sight (px per physics step,
   // signalPath.radialSpeed) — the echo's Doppler, measured off the echo just as

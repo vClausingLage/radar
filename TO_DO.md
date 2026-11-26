@@ -2,6 +2,12 @@
 
 # To Fix
 
+flaky test: "IFF control: with IFF off the same two enemy ships do engage each
+  other" (`src/tests/iffTests.ts`) failed on seed 3 in the full suite
+  (2026-11-26): 0 shots at each other, 3 launched in all. Not investigated.
+  Both are already pinned as hunters, so the standoff of two random pilots is
+  not the cause; first find out what the three shots were aimed at.
+
 flanking beaming etc RIGHT? -> test!
   (partly done: a hull's cross-section is now measured as the width it presents
   across the line of sight, so beaming a search radar really does shrink the

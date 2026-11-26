@@ -347,7 +347,9 @@ const approachByWeapon: GameTest = {
         ctx.player.radar.enterEmcon();
         const sarh = armedShooter(ctx, 0, { archetype: 'hunter', weapon: 'VIM-177', rangePx: OUT_OF_REACH_PX });
         const fnf = armedShooter(ctx, 1, { archetype: 'grinder', weapon: 'VIM-220', rangePx: OUT_OF_REACH_PX });
-        await fight(ctx, [sarh, fnf], FRAMES_PER_SWEEP * 12, false);
+        ctx.scene.muteFalseAlarms();
+        // Long enough for a slow first detection to still leave the approach to measure.
+        await fight(ctx, [sarh, fnf], FRAMES_PER_SWEEP * 24, false);
 
         const settled = (log: DuelLog) => log.investigateOffsets.slice(-60).map(Math.abs);
         ctx.check('both reached INVESTIGATE', sarh.states.has('INVESTIGATE') && fnf.states.has('INVESTIGATE'),
@@ -358,10 +360,14 @@ const approachByWeapon: GameTest = {
             && mean(settled(fnf)) > 8 && mean(settled(fnf)) < 16, `mean offset ${mean(settled(fnf)).toFixed(1)} deg`);
 
         // In reach: a fresh pair of each (moving the first drones in would show
-        // their shooters a contact that jumped, which is a course).
+        // their shooters a contact that jumped, which is a course). The first
+        // pair is taken off the field, so its radars cannot draw the new
+        // shooters off their own drones.
+        for (const log of [sarh, fnf]) { log.shooter.destroy(); log.victim.destroy(); }
         const sarhNear = armedShooter(ctx, 3, { archetype: 'hunter', weapon: 'VIM-177' });
         const fnfNear = armedShooter(ctx, 4, { archetype: 'hunter', weapon: 'VIM-220' });
-        await fight(ctx, [sarhNear, fnfNear], FRAMES_PER_SWEEP * 40);
+        ctx.scene.muteFalseAlarms();
+        await fight(ctx, [sarhNear, fnfNear], FRAMES_PER_SWEEP * 80);
         ctx.check('both shooters fire at a static drone', sarhNear.shotAt !== null && fnfNear.shotAt !== null,
             `177 ${sarhNear.shotAt}, 220 ${fnfNear.shotAt}`);
     },
@@ -393,7 +399,8 @@ async function lockAndWatch(ctx: TestContext, difficulty: Difficulty): Promise<{
     radar.enterRws();
     const onAi = (): boolean => radar.getTracks().some(t => t.age >= 1 && Phaser.Math.Distance.Between(t.pos.x, t.pos.y, ai.x, ai.y) < 60);
     // A first lock may be a dud (acquisition is a dice roll): try until one holds.
-    for (let tries = 0; tries < 4 && radar.getMode() !== 'stt'; tries++) {
+    ctx.scene.muteFalseAlarms();
+    for (let tries = 0; tries < 10 && radar.getMode() !== 'stt'; tries++) {
         await ctx.waitUntil(onAi, FRAMES_PER_SWEEP * 12);
         radar.enterStt();
         await ctx.frames(5);
