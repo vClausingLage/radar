@@ -1,6 +1,8 @@
+import type { ChaffCloud } from '../../entities/decoy';
 import Phaser from 'phaser';
 import type { GasVolume } from './types';
 import {
+    CLUTTER_GAS_DENSITY,
     ANTENNA_REFERENCE_BEAM_WIDTH_DEG,
     ANTENNA_SIDELOBE_LEVEL,
     DOPPLER_NOTCH_FLOOR,
@@ -268,6 +270,22 @@ export function chaffCellCrossSection(rangePx: number, depthPx: number): number 
     return (across / (decoySettings.BURN_THROUGH_REF_PX * beamRad)) * depth;
 }
 
+// Shared one-way loss to the reflecting surface. Each intervening cloud
+// contributes once. returnSignal accounts for the trip back.
+export function chaffTransmission(
+    from: { x: number; y: number }, to: { x: number; y: number }, clouds: ChaffCloud[],
+): number {
+    if (!clouds.length) return 1;
+    const line = new Phaser.Geom.Line(from.x, from.y, to.x, to.y);
+    let transmission = 1;
+    for (const cloud of clouds) {
+        if (Phaser.Geom.Intersects.LineToCircle(line, cloud)) {
+            transmission *= 1 - cloud.density * (1 - decoySettings.ONE_WAY_TRANSMISSION);
+        }
+    }
+    return transmission;
+}
+
 // The search processor's clutter filter at an echo of this radial speed (px
 // per physics step, the reflector's own velocity along the line of sight —
 // clutter's is zero). A Gaussian notch: 1 for anything moving well along the
@@ -495,4 +513,16 @@ function distanceToSpineSquared(x: number, y: number, spine: Phaser.Geom.Line): 
     const nx = spine.x1 + sx * t;
     const ny = spine.y1 + sy * t;
     return (x - nx) * (x - nx) + (y - ny) * (y - ny);
+}
+
+// Evaluate the current capsule directly. No stale grid cells when the band
+// drifts or spreads, and no separate rasterization pass for each radar.
+export function gasClutterAt(point: { x: number; y: number }, volumes: GasVolume[]): number {
+    let density = 0;
+    for (const volume of volumes) {
+        if (distanceToSpineSquared(point.x, point.y, volume.line) <= volume.radius ** 2) {
+            density += volume.density * CLUTTER_GAS_DENSITY;
+        }
+    }
+    return density;
 }

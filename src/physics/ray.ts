@@ -12,6 +12,27 @@ type RayTarget = {
   body?: Phaser.Physics.Arcade.Body | Phaser.Physics.Arcade.StaticBody | MatterJS.BodyType | null;
 };
 
+// Shared by radar, missile seekers and cover checks. Matter transforms
+// vertices in place, including between two casts in the same scene frame.
+// Reuse the Phaser polygons while keeping their points current.
+const polygons = new WeakMap<MatterJS.BodyType, Phaser.Geom.Polygon>();
+const partLists = new WeakMap<MatterJS.BodyType, Phaser.Geom.Polygon[]>();
+
+function polygonFor(body: MatterJS.BodyType): Phaser.Geom.Polygon {
+  const vertices = body.vertices ?? [];
+  let polygon = polygons.get(body);
+  if (!polygon || polygon.points.length !== vertices.length) {
+    polygon = new Phaser.Geom.Polygon(vertices);
+    polygons.set(body, polygon);
+  } else {
+    for (let i = 0; i < vertices.length; i++) {
+      polygon.points[i].x = vertices[i].x;
+      polygon.points[i].y = vertices[i].y;
+    }
+  }
+  return polygon;
+}
+
 export class Ray {
   // Build a polygon from an entity's Matter body vertices. For a compound body
   // this is only the convex hull (Matter keeps the true shape in its parts) —
@@ -19,8 +40,7 @@ export class Ray {
   // lands: use nearestPartHit() for that.
   getBodyPolygons(target: RayTarget): Phaser.Geom.Polygon {
     const body = target.body as MatterJS.BodyType | null;
-    const points = body?.vertices?.map((v) => ({ x: v.x, y: v.y })) ?? [];
-    return new Phaser.Geom.Polygon(points);
+    return body ? polygonFor(body) : new Phaser.Geom.Polygon();
   }
 
   // Every polygon a ray must be tested against for a body. A compound body's
@@ -30,8 +50,16 @@ export class Ray {
   getBodyParts(target: RayTarget): Phaser.Geom.Polygon[] {
     const body = target.body as MatterJS.BodyType | null;
     if (!body) return [];
-    const parts = body.parts.length > 1 ? body.parts.slice(1) : [body];
-    return parts.map(part => new Phaser.Geom.Polygon((part.vertices ?? []).map(v => ({ x: v.x, y: v.y }))));
+    const parts = body.parts.length ? body.parts : [body];
+    const start = parts.length > 1 ? 1 : 0;
+    let list = partLists.get(body);
+    if (!list) {
+      list = [];
+      partLists.set(body, list);
+    }
+    list.length = parts.length - start;
+    for (let i = start; i < parts.length; i++) list[i - start] = polygonFor(parts[i]);
+    return list;
   }
 
   // Where a line first strikes a body, and the part it struck: the true surface
@@ -41,6 +69,9 @@ export class Ray {
     line: Phaser.Geom.Line,
     target: RayTarget,
   ): { point: Phaser.Math.Vector2; part: Phaser.Geom.Polygon } | null {
+    const bounds = (target.body as MatterJS.BodyType | null)?.bounds;
+    if (bounds && (Math.max(line.x1, line.x2) < bounds.min.x || Math.min(line.x1, line.x2) > bounds.max.x
+        || Math.max(line.y1, line.y2) < bounds.min.y || Math.min(line.y1, line.y2) > bounds.max.y)) return null;
     let nearest: { point: Phaser.Math.Vector2; part: Phaser.Geom.Polygon } | null = null;
     let nearestDistSq = Infinity;
     for (const part of this.getBodyParts(target)) {
@@ -81,6 +112,9 @@ export class Ray {
 
   // Whether a point lies inside a body's actual shape (any of its parts).
   contains(target: RayTarget, point: { x: number; y: number }): boolean {
+    const bounds = (target.body as MatterJS.BodyType | null)?.bounds;
+    if (bounds && (point.x < bounds.min.x || point.x > bounds.max.x
+        || point.y < bounds.min.y || point.y > bounds.max.y)) return false;
     return this.getBodyParts(target).some(part => Phaser.Geom.Polygon.Contains(part, point.x, point.y));
   }
 

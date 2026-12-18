@@ -1,6 +1,8 @@
+import { MISSILE_FLIGHT } from "../data/missileMotor";
 import Phaser from "phaser";
 import { PlayerShip, Target } from "../../entities/ship";
 
+import { estimateLaunch, type LaunchEnvelope, type Weapon } from "./modules/launchEnvelope";
 import { LoadoutManager } from "./modules/loadoutManager";
 import { MissileGuidance, GuidanceContext } from "./modules/missileGuidance";
 
@@ -10,14 +12,13 @@ import { Loadout, Mode } from "../data/types";
 import { RadarRenderer } from "../renderer/radarRenderer";
 
 import { Vector2 } from "../../types";
-import { Missile, ActiveRadarMissile, SARHMissile, MISSILE_FLIGHT } from "../../entities/missiles";
+import { Missile, ActiveRadarMissile, SARHMissile } from "../../entities/missiles";
 import { IrSeeker } from "./modules/irSeeker";
 import type { RadarEventEmitter } from "./game/radarEventEmitter";
 import type { IrSource } from "../data/infraredPath";
 import type { GasVolume, Terrain } from "../data/types";
 import {
     IR_SEEKER_GIMBAL_DEG,
-    PHYSICS_FPS,
     VIM220_WAYPOINT_FADE_MS,
 } from "../data/radarGameSettings";
 
@@ -293,6 +294,7 @@ export class FireControl {
             owner: ship,
         });
         this.armMissile(missile, ship);
+        missile.targetId = sttTrack.id;
         this.lastAim = { x: sttTrack.pos.x, y: sttTrack.pos.y };
 
         this.activeMissiles.push(missile);
@@ -362,13 +364,9 @@ export class FireControl {
 
     // VIM-220 (ARH): TWS fire — assigns the missile to the next un-engaged
     // track. Ship guides it mid-course; its own radar takes over at terminal.
-    // Returns whether the missile actually left the rail.
-    private fireVim220(ctx: ShootContext): boolean {
-        const ship = ctx.ship;
-        if (!ship) return false;
-        if (!this.vim220Ready()) return false;
-
-        const ownerPos = ship.getPosition();
+    private nextVim220Target(ctx: ShootContext): Track | undefined {
+        if (!ctx.ship) return undefined;
+        const ownerPos = ctx.ship.getPosition();
 
         // Engage the nearest track not already assigned to a live missile, so
         // successive shots walk outward from the closest contact. (Missiles
@@ -382,10 +380,19 @@ export class FireControl {
         );
         // A track the pilot designated goes first, if it is still free.
         const free = ctx.tracks.filter(t => !engaged.has(t.id));
-        const target = free.find(t => t.id === ctx.designatedId) ?? free
+        return free.find(t => t.id === ctx.designatedId) ?? free
             .sort((a, b) =>
                 Phaser.Math.Distance.Between(ownerPos.x, ownerPos.y, a.pos.x, a.pos.y) -
                 Phaser.Math.Distance.Between(ownerPos.x, ownerPos.y, b.pos.x, b.pos.y))[0];
+    }
+
+    private fireVim220(ctx: ShootContext): boolean {
+        const ship = ctx.ship;
+        if (!ship) return false;
+        if (!this.vim220Ready()) return false;
+
+        const target = this.nextVim220Target(ctx);
+
         // No track needed with a full route — the missile goes active at WP1
         // and searches along the WP1→WP2 direction (maddog on the datalink).
         if (!target && !this.hasFullVim220Route()) return false;
@@ -413,6 +420,12 @@ export class FireControl {
         this.launchVim220(ship, track, true);
         this.lastAim = { x: track.pos.x, y: track.pos.y };
         return 'VIM-220';
+    }
+
+    // Only local, pre-activation shots depend on a TWS track slot.
+    supportingTrack(id: number): boolean {
+        return this.activeMissiles.some(m => m instanceof ActiveRadarMissile && m.active
+            && !m.targetViaLink && m.targetId === id && !m.isActiveRadarEnabled());
     }
 
     getLastAim(): { x: number; y: number } | null {
@@ -471,8 +484,33 @@ export class FireControl {
     // Whether a VIM-177 this ship launched is still flying on its lock — the
     // STT is then guiding, not merely tracking, and its emission says so
     // (rwr.ts 'vim177-illuminator').
-    isGuidingSarh(): boolean {
-        return this.activeMissiles.some(m => m instanceof SARHMissile && m.active);
+    isGuidingSarh(trackId: number | null): boolean {
+        return this.activeMissiles.some(m => m instanceof SARHMissile && m.active && m.targetId === trackId);
+    }
+
+    private estimate?: { weapon: Weapon; track: Track; at: number; value: LaunchEnvelope | null };
+
+    getLaunchEnvelope(mode: Mode, ctx: ShootContext, framesPerUpdate: number): LaunchEnvelope | null {
+        const weapon = this.loadoutManager.getActiveType();
+        if (!ctx.ship || this.getWeaponLoad(weapon) <= 0) return null;
+        let track: Track | null | undefined;
+        if (mode === 'tws' && weapon === 'VIM-220' && !this.vim220Waypoints.length) {
+            track = this.nextVim220Target(ctx);
+        } else if (mode === 'stt' && (weapon === 'VIM-177' || weapon === 'VIM-90')) {
+            track = ctx.sttTrack;
+            if (weapon === 'VIM-90' && track && !this.withinSeekerGimbal(ctx, this.irCue(mode, ctx)!)) return null;
+        } else return null;
+        if (!track || track.confidence < 0.6) return null;
+
+        // Limit the trajectory search to ten per second on the player's HUD.
+        const at = this.scene.time.now;
+        const cached = this.estimate;
+        if (cached && cached.weapon === weapon && cached.track === track && at - cached.at < 100) {
+            return cached.value;
+        }
+        const value = estimateLaunch(weapon, ctx.ship.getPosition(), ctx.ship.getDirection(), track, framesPerUpdate);
+        this.estimate = { weapon, track, at, value };
+        return value;
     }
 
     // Max range (px) of the currently selected weapon, for the range indicator.
@@ -482,8 +520,7 @@ export class FireControl {
 
     // Max range (px) of a weapon type: the distance it covers under motor burn.
     getMissileRange(type: string): number | null {
-        const flight = (MISSILE_FLIGHT as Record<string, { speed: number; burnTime: number }>)[type];
-        return flight ? flight.speed * PHYSICS_FPS * flight.burnTime : null;
+        return MISSILE_FLIGHT[type as Weapon]?.range ?? null;
     }
 
     // HUD readout for the last-fired VIM-220's seeker: 0 ("RADAR ACTIVE") once
@@ -517,7 +554,7 @@ export class FireControl {
     // a rock (one that runs out of motor is destroyed by the guidance itself).
     private narrateImpacts(ctx: GuidanceContext): void {
         for (const missile of this.activeMissiles) {
-            if (!missile.active) this.narrate(ctx.now, () => `${missile.missileType} impact after ${missile.missileAge} s`);
+            if (!missile.active) this.narrate(ctx.now, () => `${missile.missileType} impact after ${missile.missileAge.toFixed(1)} s`);
         }
     }
 
@@ -533,8 +570,8 @@ export class FireControl {
     // changes neither when the round dies nor how it flew.
     private onBurnout(missile: Missile): void {
         const pos = { x: missile.x, y: missile.y };
-        this.narrate(this.scene.time.now, () => `${missile.missileType} burned out after ${missile.missileBurnTime} s, nothing in reach`);
-        this.events.emitMissileLost(missile.missileType, 'burnout', pos);
+        this.narrate(this.scene.time.now, () => `${missile.missileType} expired after ${missile.missileAge.toFixed(2)} s (fuel left ${missile.motor.fuel.toFixed(2)} s, steering used ${missile.motor.turnBurnSeconds.toFixed(2)} s)`);
+        this.events.emitMissileLost(missile.missileType, missile.missileAge >= missile.lifetime ? 'expired' : 'energy', pos);
         if (this.radarRenderer) this.spawnBurnoutBurst(pos);
     }
 
@@ -544,7 +581,7 @@ export class FireControl {
     // lock, and no ship near where the track last sat means exactly that.
     private watchSarhLock(ctx: GuidanceContext): void {
         const sarhLive = this.activeMissiles.some(m => m instanceof SARHMissile && m.active);
-        const lockHeld = ctx.sttTrack !== null;
+        const lockHeld = this.isGuidingSarh(ctx.sttTrack?.id ?? null);
         if (this.sarhRiding && !lockHeld && sarhLive && this.lastSttPos) {
             const last = this.lastSttPos;
             const targetStillThere = ctx.targets.some(t =>
@@ -554,8 +591,8 @@ export class FireControl {
                 this.narrate(ctx.now, () => 'lock lost with a VIM-177 in flight: no illumination, ballistic');
             }
         }
-        this.sarhRiding = lockHeld && sarhLive;
-        if (ctx.sttTrack) this.lastSttPos = { x: ctx.sttTrack.pos.x, y: ctx.sttTrack.pos.y };
+        this.sarhRiding = lockHeld;
+        if (lockHeld && ctx.sttTrack) this.lastSttPos = { x: ctx.sttTrack.pos.x, y: ctx.sttTrack.pos.y };
     }
 
     // A small flash and expanding ring where the motor died. Pure looks, no

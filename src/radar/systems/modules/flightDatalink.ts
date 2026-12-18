@@ -188,11 +188,11 @@ export class FlightDatalink {
     // link carries the picture as it is now, not a history, so a track the
     // member has dropped (or never held, in EMCON) is simply absent. Snapshots,
     // not the radar's live objects - a report must not change under a reader.
-    publishTracks(sourceId: number, tracks: Track[], now: number): void {
+    publishTracks(sourceId: number, tracks: Track[], now: number, velocityFrames?: number): void {
         this.trackReports.set(sourceId, tracks.map(track => ({
             sourceId,
             timestamp: now,
-            track: { ...track, pos: { x: track.pos.x, y: track.pos.y }, history: [] },
+            track: { ...track, velocityFrames: velocityFrames ?? track.velocityFrames, pos: { x: track.pos.x, y: track.pos.y }, history: [] },
         })));
         this.fusedCache = null;
     }

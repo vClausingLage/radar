@@ -4,7 +4,7 @@ import { Target } from '../entities/ship';
 import { SARHMissile } from '../entities/missiles';
 
 // In-game tests for the missile's life after the rail: that a round whose
-// motor runs out says so, and where; that a VIM-177 whose STT lock breaks says
+// flight time runs out says so, and where; that a VIM-177 whose STT lock breaks says
 // it is flying ballistic (once, and only when the lock - not the target - was
 // lost); and that the round keeps the flight it always had, with the lifecycle
 // events changing nothing about it.
@@ -13,13 +13,10 @@ import { SARHMissile } from '../entities/missiles';
 // A 60-degree RWS cone stepped 1 degree per frame: one sweep leg per 60 frames.
 const FRAMES_PER_SWEEP = 60;
 
-// Burn time of a VIM-177 is 14 s at 0.6 px per step and 60 steps a second:
-// a round that outlives its motor (age ticks past 14) has flown about
-// 15 x 36 = 540 px. A tolerance, not a figure to the pixel: the age clock is
-// the guidance's own once-a-second tick.
-const SARH_BURNOUT_RANGE_PX = 540;
-const SARH_BURNOUT_TOLERANCE_PX = 90;
-const SARH_BURNOUT_FRAMES = 60 * 18;
+// 2 s accelerating from 60% to full speed, then 17 s at 36 px/s.
+const SARH_RANGE_PX = 669.6;
+const SARH_TOLERANCE_PX = 12;
+const SARH_EXPIRY_FRAMES = 60 * 20;
 
 type Point = { x: number; y: number };
 
@@ -85,32 +82,33 @@ function liveBursts(ctx: TestContext): number {
 
 const BURST_GONE_MAX_FRAMES = 3000;
 
-// (a) Lock held to the end at a range the motor cannot cover: the round runs
-// out of motor short of the hull, says so at the point it died, and - the lock
-// never broke - says nothing about ballistic flight.
+// (a) The lock holds past the maximum straight-line flight distance.
 const burnoutIsAnnouncedWhereItDied: GameTest = {
-    name: 'Missile life: a VIM-177 that runs out of motor reports burnout at the point it died',
-    description: 'STT lock on a cargo drone 640 px out, beyond the 540 px the round can fly. One missile-lost '
-        + 'event (VIM-177, burnout) carries the round\'s last position, about 540 px from the rail, a '
+    name: 'Missile life: a VIM-177 that reaches its flight limit reports expiry at the point it died',
+    description: 'STT lock on a cargo drone 770 px out, beyond the 670 px the round can fly. One missile-lost '
+        + 'event (VIM-177, expired) carries the round\'s last position, about 670 px from the rail, a '
         + 'small burst is drawn there and gone again, and no ballistic call is made because the lock held.',
     async run(ctx) {
         const baseline = liveBursts(ctx);
-        const shot = await fireVim177(ctx, 640);
+        // Give this isolated test a longer display ring. The stock 700 px
+        // ring leaves too little room for the broadside cargo hull itself.
+        (ctx.player.radar as unknown as { range: number }).range = 800;
+        const shot = await fireVim177(ctx, 770);
         if (!shot) return;
         let last: Point = { x: shot.missile!.x, y: shot.missile!.y };
         const done = await ctx.waitUntil(() => {
             const m = shot.missile!;
             if (m.active) last = { x: m.x, y: m.y };
             return shot.lost.length > 0;
-        }, SARH_BURNOUT_FRAMES);
-        ctx.check('burnout is reported', done);
+        }, SARH_EXPIRY_FRAMES);
+        ctx.check('expiry is reported', done);
         const event = shot.lost[0];
         ctx.check('the event names the weapon and the reason',
-            event?.weaponType === 'VIM-177' && event?.reason === 'burnout',
+            event?.weaponType === 'VIM-177' && event?.reason === 'expired',
             `${event?.weaponType} ${event?.reason}`);
         const fromRail = event ? Phaser.Math.Distance.Between(shot.launch.x, shot.launch.y, event.pos.x, event.pos.y) : 0;
-        ctx.check('it died about a motor-burn from the rail',
-            Math.abs(fromRail - SARH_BURNOUT_RANGE_PX) <= SARH_BURNOUT_TOLERANCE_PX, `${fromRail.toFixed(0)} px`);
+        ctx.check('it died about one flight limit from the rail',
+            Math.abs(fromRail - SARH_RANGE_PX) <= SARH_TOLERANCE_PX, `${fromRail.toFixed(0)} px`);
         const offLast = event ? Phaser.Math.Distance.Between(last.x, last.y, event.pos.x, event.pos.y) : Infinity;
         ctx.check('the point is where the missile was last seen', offLast <= 10, `${offLast.toFixed(1)} px`);
         ctx.check('the round is gone', !shot.missile!.active);
@@ -127,14 +125,14 @@ const burnoutIsAnnouncedWhereItDied: GameTest = {
 
 // (b) The tension moment: lock broken with a VIM-177 in the air. One call, at
 // the moment of loss; the round holds its heading from then on, and still
-// expires at burnout like any other.
+// expires at its flight limit like any other.
 const lockLostMakesItBallistic: GameTest = {
     name: 'Missile life: a broken STT lock with a VIM-177 in the air is announced once and the round flies straight',
     description: 'Fire at a drone 420 px out and 15 degrees off the nose, then drop out of STT. Exactly one sarh-ballistic event, on the '
-        + 'frame the lock goes; the missile holds the heading it had then; the round still ends at burnout.',
+        + 'frame the lock goes; the missile holds the heading it had then; the round still ends at its flight limit.',
     async run(ctx) {
         // 15 degrees off the nose: the round, once ballistic, flies past it
-        // rather than into it, so only the motor ends its flight.
+        // rather than into it, so only the flight limit ends its flight.
         const shot = await fireVim177(ctx, 420, 15);
         if (!shot) return;
         await ctx.frames(30);
@@ -152,9 +150,9 @@ const lockLostMakesItBallistic: GameTest = {
         const held = Math.hypot(missile.direction.x - heading.x, missile.direction.y - heading.y);
         ctx.check('and holds the heading it had when the lock went', held < 1e-6, `drift ${held.toExponential(1)}`);
 
-        const done = await ctx.waitUntil(() => shot.lost.length > 0, SARH_BURNOUT_FRAMES);
-        ctx.check('a ballistic round still ends at burnout', done && shot.lost[0]?.reason === 'burnout');
-        ctx.check('burnout adds no second ballistic call', shot.ballistic.length === 1);
+        const done = await ctx.waitUntil(() => shot.lost.length > 0, SARH_EXPIRY_FRAMES);
+        ctx.check('a ballistic round still ends at its flight limit', done && shot.lost[0]?.reason === 'expired');
+        ctx.check('expiry adds no second ballistic call', shot.ballistic.length === 1);
         shot.stop();
     },
 };

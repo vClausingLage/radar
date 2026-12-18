@@ -1,5 +1,6 @@
 import Phaser from "phaser";
 import Game from "./game";
+import type { Archetype } from "../controller/pilot";
 import { DishRadarStation } from "../entities/dishRadarStation";
 import { FlightDatalink } from "../radar/systems/modules/flightDatalink";
 import { PlayerShip, Target } from "../entities/ship";
@@ -41,7 +42,7 @@ export const STATION_POSITION: Vector2 = { x: 2400, y: 2250 };
 export const PARKED_POSITION: Vector2 = { x: PAD_POSITION.x + 200, y: PAD_POSITION.y + 85 };
 
 // Hostile pickets hold station in the gas shadow, strung out along the band
-// like a real picket line. Where along it is random every run, but they are
+// like a real picket line. Positions repeat on a retry, but they are
 // always at least this far behind the capsule's edge: the dish's energy has
 // to cross the whole band twice to echo off them, which the budget does not
 // cover, so Disco has no picture there — that is what makes it a no-go zone
@@ -81,6 +82,9 @@ const IDENTITY_MATCH_PX = 120;
 const LANDING_MS = 1500;
 // ...or glides across to its spot on the pad first, when towed in.
 const LANDING_GLIDE_MS = 4000;
+// The pad sits in the border avoidance strip. Hand off from route
+// steering to the landing glide before a freighter turns away from it.
+const GLIDE_CAPTURE_PX = 300;
 
 // Scripted radio traffic starts a beat after the scene opens, once the
 // briefing card is up.
@@ -126,6 +130,7 @@ export default abstract class CampaignLevel extends Game {
     protected pickets: Target[] = [];
     // How much of the gas band's drift the pickets have already followed.
     private picketOffset: Vector2 = { x: 0, y: 0 };
+    private readonly touchdowns = new Map<number, Vector2>();
     private callsigns = new Map<number, string>();
     // Ships identified by eye; hostiles declared (by eye or by Disco).
     protected identified = new Set<number>();
@@ -242,6 +247,7 @@ export default abstract class CampaignLevel extends Game {
         this.pickets = [];
         this.picketOffset = { x: 0, y: 0 };
         this.callsigns.clear();
+        this.touchdowns.clear();
         this.identified.clear();
         this.declaredHostile.clear();
         this.landed.clear();
@@ -326,6 +332,12 @@ export default abstract class CampaignLevel extends Game {
         return this.callsigns.get(ship.id) ?? (ship.side === 'friendly' ? 'FRIENDLY' : 'HOSTILE');
     }
 
+    protected placeCover(position: Vector2, bodyRadius: number): void {
+        this.registerTerrain(this.add.asteroid({
+            position, bodyRadius, direction: 0, speed: 0, spin: false, angle: 0,
+        }));
+    }
+
     // Hostile cruisers holding station in the gas shadow. Stationary: a picket
     // is an emplacement, not a patrol. See the PICKET_* constants for the
     // layout rules. `keepClear` reserves a stretch of the band (distance along
@@ -340,10 +352,10 @@ export default abstract class CampaignLevel extends Game {
         // inside the world once pushed back to their depth.
         const stations: { along: number; pos: Vector2 }[] = [];
         for (let attempt = 0; attempt < PICKET_PLACEMENT_ATTEMPTS && stations.length < count; attempt++) {
-            const t = Phaser.Math.FloatBetween(0, length);
+            const t = this.layout.realInRange(0, length);
             if (stations.some(s => Math.abs(s.along - t) < PICKET_SPACING_PX)) continue;
             if (keepClear && Math.abs(t - keepClear.along) < keepClear.halfWidth) continue;
-            const depth = PICKET_MIN_DEPTH_PX + Phaser.Math.FloatBetween(0, PICKET_DEPTH_BAND_PX);
+            const depth = PICKET_MIN_DEPTH_PX + this.layout.realInRange(0, PICKET_DEPTH_BAND_PX);
             const pos = {
                 x: GAS_FROM.x + along.x * t + inward.x * depth,
                 y: GAS_FROM.y + along.y * t + inward.y * depth,
@@ -358,7 +370,7 @@ export default abstract class CampaignLevel extends Game {
         // from any neighbour it would otherwise bring inside the cone.
         const towardGas = Phaser.Math.RadToDeg(Math.atan2(-inward.y, -inward.x));
         for (const station of stations) {
-            let jitter = Phaser.Math.Between(-PICKET_HEADING_JITTER_DEG, PICKET_HEADING_JITTER_DEG);
+            let jitter = this.layout.between(-PICKET_HEADING_JITTER_DEG, PICKET_HEADING_JITTER_DEG);
             for (const other of stations) {
                 if (other === station) continue;
                 const bearing = Phaser.Math.RadToDeg(
@@ -386,7 +398,7 @@ export default abstract class CampaignLevel extends Game {
     // straight out of the far edge, then flies at `destination`. It prosecutes
     // anything its radar finds on the way — and it cannot tell friend from
     // foe any better than the player can, so it goes for the traffic too.
-    protected spawnRaider(along: number, depth: number, destination: Vector2): Target {
+    protected spawnRaider(along: number, depth: number, destination: Vector2, archetype?: Archetype): Target {
         const inward = this.shadowNormal();
         const start = this.spinePoint(along, depth);
         const exit = this.spinePoint(along, -RAIDER_EXIT_PX);
@@ -395,6 +407,7 @@ export default abstract class CampaignLevel extends Game {
             y: start.y,
             direction: Phaser.Math.RadToDeg(Math.atan2(-inward.y, -inward.x)),
             speed: RAIDER_SPEED,
+            archetype,
             type: 'cruiser',
             route: [exit, destination],
         });
@@ -416,7 +429,8 @@ export default abstract class CampaignLevel extends Game {
     }
 
     // A friendly ship on the scene's books.
-    protected addFriendly(ship: Target, callsign: string): Target {
+    protected addFriendly(ship: Target, callsign: string, touchdown?: Vector2): Target {
+        if (touchdown) this.touchdowns.set(ship.id, touchdown);
         this.setCallsign(ship, callsign);
         this.friendlies.push(ship);
         this.targets.push(ship);
@@ -614,7 +628,8 @@ export default abstract class CampaignLevel extends Game {
             if (ship.active || this.splashed.has(ship.id)) continue;
             this.splashed.add(ship.id);
             this.declaredHostile.add(ship.id);
-            this.comms?.noteSplash({ x: ship.x, y: ship.y }, this.time.now);
+            const position = ship.destroyedPosition ?? (ship.body ? ship.getPosition() : undefined);
+            if (position) this.comms?.noteSplash(position, this.time.now);
             this.showCommsHud(`SPLASH — ${this.callsignOf(ship)}`);
             if (this.onHostileDestroyed) this.onHostileDestroyed(ship);
             else this.radio?.say('splash', 'splash-ack');
@@ -625,7 +640,12 @@ export default abstract class CampaignLevel extends Game {
     private landArrivedTraffic(): void {
         for (const ship of this.friendlies) {
             if (!ship.active || !ship.body || this.landed.has(ship.id)) continue;
-            if (ship.controller?.hasArrived()) this.landShip(ship);
+            const touchdown = this.touchdowns.get(ship.id);
+            if (touchdown && Phaser.Math.Distance.BetweenPoints(ship, touchdown) <= GLIDE_CAPTURE_PX) {
+                this.landShip(ship, touchdown);
+            } else if (ship.controller?.hasArrived()) {
+                this.landShip(ship);
+            }
         }
     }
 
@@ -719,7 +739,7 @@ export default abstract class CampaignLevel extends Game {
     private onContinue = () => {
         if (!this.outcome) return;
         if (this.outcome === 'failed') {
-            this.scene.restart({ difficulty: this.difficulty });
+            this.scene.restart({ difficulty: this.difficulty, layoutSeed: this.layoutSeed });
             return;
         }
         this.scene.start(this.nextLevel() ?? 'StartMenu', { difficulty: this.difficulty });

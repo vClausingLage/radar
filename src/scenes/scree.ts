@@ -6,8 +6,8 @@ import Game from './game';
 // across the beam in front of a bank stays in the notch for the length of it.
 // Fixed, so a rematch is the same field.
 const ROCKS: { x: number; y: number; angle: number }[] = [
-    { x: 700, y: 1420, angle: 20 }, { x: 960, y: 1360, angle: 140 }, { x: 1220, y: 1400, angle: 75 },
-    { x: 1980, y: 1400, angle: 200 }, { x: 2220, y: 1360, angle: 310 }, { x: 2380, y: 1520, angle: 45 },
+    { x: 700, y: 1420, angle: 20 }, { x: 960, y: 1360, angle: 140 }, { x: 1290, y: 1400, angle: 75 },
+    { x: 1910, y: 1400, angle: 200 }, { x: 2220, y: 1360, angle: 310 }, { x: 2380, y: 1520, angle: 45 },
     { x: 1300, y: 1900, angle: 250 }, { x: 1930, y: 1880, angle: 100 },
 ];
 const ROCK_RADIUS_PX = 70;
@@ -48,8 +48,8 @@ export default class Scree extends Game {
     // escalates but the pilot stays a grinder: a hunter never beams.
     protected buildScenario(): void {
         this.targets.push(
-            this.add.target({ x: 1120, y: 1530, direction: 180, speed: .1, type: 'cruiser', archetype: 'stalker' }),
-            this.add.target({ x: 2000, y: 1530, direction: 0, speed: .1, type: 'cruiser', ...this.escalate(), archetype: 'grinder' }),
+            this.add.target({ x: 1350, y: 1530, direction: 180, speed: .1, type: 'cruiser', archetype: 'stalker' }),
+            this.add.target({ x: 1850, y: 1530, direction: 0, speed: .1, type: 'cruiser', ...this.escalate(), archetype: 'grinder' }),
         );
     }
 

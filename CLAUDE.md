@@ -52,6 +52,13 @@ src/scenes/campaignLevel.ts  Campaign base: the shared theatre (surface/pad, dis
 src/scenes/level1..3.ts  Mule Train (VID traffic) / Shepherd (tow a derelict,
                          raider) / Backdoor (raid through the gas). Story lines
                          live in src/audio/radioScript.json
+src/scenes/blind.ts, scree.ts, theDoor.ts, phantom.ts, escort.ts
+                         Free-play theatres: each one sim rule turned into a
+                         lesson. Blind (pure tracking; RCS sets who is seen first)
+                         / Scree (rock shadow + Doppler notch) / The Door (gas
+                         eats the round trip; a silent stalker, IRST) / Phantom
+                         (false alarms, ID before you shoot) / Escort (what PPLI
+                         does and does not tell you; IFF on a crossing Mule)
 src/scenes/oneOnOne.ts   One versus two: the player against a two-ship hostile flight
 src/scenes/startMenu.ts  Menu, ScenarioKey ('duel' | 'occluded' | 'skirmish')
 src/scenes/cameraRig.ts  The player's view: zoom fitted to the canvas, camera led along the

@@ -1,14 +1,17 @@
+import type { ChaffCloud } from '../../../entities/decoy';
 import Phaser from 'phaser';
 import { RadarReturn } from '../../data/radarReturn';
 import {
   CFAR_REFERENCE_CELLS,
   CFAR_THRESHOLD_FACTOR,
   CLUTTER_CELL_PX,
+  CLUTTER_CHAFF_DENSITY,
   CLUTTER_SAMPLE_TTL_MS,
   MTI_ACTIVATION_DENSITY,
   RADAR_FALSE_ALARM_RATE,
 } from '../../data/radarGameSettings';
-import { dopplerNotchGain } from '../../data/signalPath';
+import type { GasVolume } from '../../data/types';
+import { dopplerNotchGain, gasClutterAt } from '../../data/signalPath';
 
 type ClutterCell = { density: number; at: number };
 
@@ -29,6 +32,23 @@ type ClutterCell = { density: number; at: number };
 // does not need to track exactly how far the beam that logged it could
 // resolve, only roughly where it is.
 export class CfarDetector {
+  private gas: GasVolume[] = [];
+
+  setGasVolumes(volumes: GasVolume[]): void {
+    this.gas = volumes;
+  }
+
+  // Track a lit cloud separately so its initial density cannot persist for
+  // another terrain TTL after it disperses.
+  private readonly chaff = new Map<string, Set<ChaffCloud>>();
+
+  addChaff(point: { x: number; y: number }, cloud: ChaffCloud): void {
+    const key = this.key(point.x, point.y);
+    let sources = this.chaff.get(key);
+    if (!sources) this.chaff.set(key, sources = new Set());
+    sources.add(cloud);
+  }
+
   private cells: Map<string, ClutterCell> = new Map();
 
   private key(x: number, y: number): string {
@@ -54,6 +74,10 @@ export class CfarDetector {
   // Drop clutter whose source has moved on — gas drifting off, terrain the
   // beam has not swept in a while.
   tick(now: number): void {
+    for (const [key, sources] of this.chaff) {
+      for (const cloud of sources) if (cloud.density <= 0) sources.delete(cloud);
+      if (!sources.size) this.chaff.delete(key);
+    }
     for (const [k, cell] of this.cells) {
       if (now - cell.at > CLUTTER_SAMPLE_TTL_MS) this.cells.delete(k);
     }
@@ -76,8 +100,7 @@ export class CfarDetector {
       for (let dy = -half; dy <= half; dy++) {
         if (dx === 0 && dy === 0) continue;
         count++;
-        const cell = this.cells.get(`${cx + dx},${cy + dy}`);
-        if (cell && now - cell.at <= CLUTTER_SAMPLE_TTL_MS) sum += cell.density;
+        sum += this.densityAt(`${cx + dx},${cy + dy}`, now);
       }
     }
 
@@ -88,7 +111,9 @@ export class CfarDetector {
   // with nothing nearby, growing with the clutter logged around it. Receiver
   // divides a hit's signal by this before the normal detection test.
   noiseFloorMultiplier(point: { x: number; y: number }, now: number): number {
-    return 1 + CFAR_THRESHOLD_FACTOR * this.localDensity(point, now);
+    // Diffuse gas raises the noise floor, but does not behave like a
+    // stationary rock and switch the zero-Doppler notch on by itself.
+    return 1 + CFAR_THRESHOLD_FACTOR * (this.localDensity(point, now) + gasClutterAt(point, this.gas));
   }
 
   // The raw mean clutter density around `point`, without the threshold
@@ -125,8 +150,17 @@ export class CfarDetector {
   // What the clutter map holds for the one cell `point` lies in, 0 if
   // nothing live is logged there.
   private cellDensity(point: { x: number; y: number }, now: number): number {
-    const cell = this.cells.get(this.key(point.x, point.y));
-    return cell && now - cell.at <= CLUTTER_SAMPLE_TTL_MS ? cell.density : 0;
+    return this.densityAt(this.key(point.x, point.y), now);
+  }
+
+  private densityAt(key: string, now: number): number {
+    const cell = this.cells.get(key);
+    let density = cell && now - cell.at <= CLUTTER_SAMPLE_TTL_MS ? cell.density : 0;
+    const sources = this.chaff.get(key);
+    if (sources) {
+      for (const cloud of sources) density = Math.max(density, CLUTTER_CHAFF_DENSITY * cloud.density);
+    }
+    return density;
   }
 
   // Thermal false alarm: the receiver's own noise can cross the detection

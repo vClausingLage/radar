@@ -20,6 +20,7 @@ export interface Track {
     dist: number
     dir: number
     speed: number
+    velocityFrames?: number // source sweep length for datalink snapshots
     age: number
     lastUpdate: number
     confidence: number

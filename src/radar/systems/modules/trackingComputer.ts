@@ -56,6 +56,7 @@ type TrackingOptions = {
   maxMissedScans?: number;
   // Simultaneous tracks maintained (TWS caps this; RWS does not).
   maxTracks?: number;
+  priority?: (track: Track) => number;
   // Minimum detectable velocity, in px per update.
   minCourseSpeed?: number;
   // Updates of track history the reported course is fitted across.
@@ -131,6 +132,7 @@ export class TrackingComputer {
     {
       maxMissedScans = TRACK_MAX_MISSED_SCANS,
       maxTracks = Infinity,
+      priority,
       minCourseSpeed = TRACK_MIN_COURSE_SPEED_PX,
       courseWindow = TRACK_COURSE_WINDOW_SCANS,
       courseFromMeasurements = false,
@@ -206,12 +208,17 @@ export class TrackingComputer {
     }
     this.states = this.states.filter(s => s.missedScans < maxMissedScans);
 
-    // Enforce the track cap (TWS): keep the highest-confidence tracks.
+    // Apply slot priority only after normal ageing and drop rules.
     if (this.states.length > maxTracks) {
-      this.states.sort((a, b) => b.track.confidence - a.track.confidence);
+      this.states.sort((a, b) =>
+        (priority?.(b.track) ?? 0) - (priority?.(a.track) ?? 0)
+        || b.track.confidence - a.track.confidence
+        || a.missedScans - b.missedScans
+        || Phaser.Math.Distance.Squared(ownerPos.x, ownerPos.y, a.track.pos.x, a.track.pos.y)
+          - Phaser.Math.Distance.Squared(ownerPos.x, ownerPos.y, b.track.pos.x, b.track.pos.y));
       if (this.observer) {
         for (const s of this.states.slice(maxTracks)) {
-          this.observer(`track #${s.track.id} evicted: TWS keeps ${maxTracks}, confidence ${s.track.confidence.toFixed(2)} was lowest`);
+          this.observer(`track #${s.track.id} evicted: TWS keeps ${maxTracks}, lower priority or quality (confidence ${s.track.confidence.toFixed(2)})`);
         }
       }
       this.states = this.states.slice(0, maxTracks);

@@ -4,7 +4,7 @@ import { AiUnitController } from "../controller/aiUnitController";
 import { Vector2 } from "../types";
 import { PlayerController } from "../controller/playerController";
 import { createEntityId } from './entityId';
-import { Decoy } from "./decoy";
+import { CHAFF_DEPLOYED, Decoy } from "./decoy";
 import { decoySettings } from "../radar/data/radarGameSettings";
 import { Exhaust, EXHAUST_NOZZLES, SHIP_EXHAUST } from "./exhaust";
 import { fitBodyToOutline } from "../physics/bodyShape";
@@ -71,7 +71,12 @@ export abstract class Ship extends Phaser.Physics.Matter.Sprite {
         this.exhaust.update();
     }
 
+    // Matter removes the position getters' backing body during destruction.
+    // Campaign loss reporting runs on the following scene update.
+    destroyedPosition?: Vector2;
+
     destroy(fromScene?: boolean): void {
+        if (this.body && !fromScene) this.destroyedPosition = this.getPosition();
         this.exhaust?.destroy();
         super.destroy(fromScene);
     }
@@ -175,8 +180,8 @@ export abstract class Ship extends Phaser.Physics.Matter.Sprite {
     // ── Chaff / decoys ─────────────────────────────────────────────────────
     // Available to every ship (player and AI). A deployed cloud lingers and its
     // circle is lit by radar rays passing through it (Radar.reflectorsAlong) and
-    // masks a seeker's line of sight (MissileRadar).
-    private decoys: Decoy[] = [];
+    // attenuates returns for both ship and missile receivers.
+    private readonly decoys: Decoy[] = [];
     private remainingDecoys = decoySettings.COUNT;
 
     // Deploy a chaff cloud at the ship's tail, where it blooms in the hull's
@@ -188,7 +193,9 @@ export abstract class Ship extends Phaser.Physics.Matter.Sprite {
         const decoyX = this.x + Math.cos(rearDirectionRad) * spawnDistance;
         const decoyY = this.y + Math.sin(rearDirectionRad) * spawnDistance;
 
-        this.decoys.push(new Decoy(this.scene, decoyX, decoyY));
+        const cloud = new Decoy(this.scene, decoyX, decoyY, this.body?.velocity ?? { x: 0, y: 0 });
+        this.decoys.push(cloud);
+        this.scene.events.emit(CHAFF_DEPLOYED, cloud);
         this.remainingDecoys--;
     }
 
@@ -196,18 +203,9 @@ export abstract class Ship extends Phaser.Physics.Matter.Sprite {
         return this.remainingDecoys;
     }
 
-    // Prune expired chaff (and fade the live ones), then return the survivors.
+    // The scene owns the clouds after deployment, including after ship loss.
     getActiveDecoys(): Decoy[] {
-        const now = this.scene.time.now;
-        this.decoys = this.decoys.filter(d => {
-            if (d.isExpired(now)) {
-                d.destroy();
-                return false;
-            }
-            d.update(now);
-            return true;
-        });
-        return this.decoys;
+        return this.decoys.filter(d => !d.isExpired(this.scene.time.now));
     }
 }
 

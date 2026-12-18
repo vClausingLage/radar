@@ -1,24 +1,27 @@
+// BURN_TIME is full-thrust seconds. FLIGHT_TIME caps drift after launch.
+// TURN_SPEED is the maximum heading change in degrees per second.
 export const missileSettings = {
     "VIM-177": {
         SPEED: .6,
-        TURN_SPEED: 0.7,
-        BURN_TIME: 14
+        TURN_SPEED: 40,
+        BURN_TIME: 6,
+        FLIGHT_TIME: 19
     },
     // Infrared, short range, fire-and-forget (Fox Two). Fast and agile with a
     // short burn: its seeker, not its motor, is what limits the shot.
-    // TURN_SPEED here is a hard turn-rate limit in deg/s on what proportional
-    // navigation commands (MissileGuidance.guideInfrared), not the blend
-    // factor the radar missiles steer by. 0.65 px/step at 50 deg/s is a turn
+    // At 0.65 px/step and 50 deg/s the VIM-90 has a turn
     // radius of ~45 px.
     "VIM-90": {
         SPEED: .65,
         TURN_SPEED: 50,
-        BURN_TIME: 8,
+        BURN_TIME: 4,
+        FLIGHT_TIME: 11,
     },
     "VIM-220": {
         SPEED: .5,
-        TURN_SPEED: 0.8,
-        BURN_TIME: 15,
+        TURN_SPEED: 46,
+        BURN_TIME: 6,
+        FLIGHT_TIME: 20,
         // The onboard seeker comes online when this close (px) to its target,
         // rather than after a fixed time.
         ACTIVE_RADAR_ACTIVATION_RANGE: 250,

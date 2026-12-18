@@ -1,6 +1,7 @@
 import Phaser from "phaser";
 import CampaignLevel, { PAD_POSITION, STATION_POSITION } from "./campaignLevel";
 import { Target } from "../entities/ship";
+import { targetShipSettings } from "../settings";
 import { RadioLineKey } from "../audio/radioNet";
 import { Vector2 } from "../types";
 import { FlightDatalink } from "../radar/systems/modules/flightDatalink";
@@ -14,28 +15,30 @@ const MULE_LANDING: Vector2 = { x: PAD_POSITION.x - 100, y: PAD_POSITION.y + 30 
 // It comes out this long after the player is off the pad.
 const MULE_DELAY_MS = 20000;
 
-// The raid: two cruisers line abreast, far enough apart along the band that
+// The raid: two cruisers in separate lanes, far enough apart along the band that
 // neither has the other in its cone, a little deeper in the gas than Mule —
 // they are chasing him. They enter the band once he has a lead on them: the
 // gas soaks up their radar as well as Disco's, so from the far side of it
 // they cannot hold him, and he comes out with the length of the band between
 // them. (Much less, and they shoot him down inside it, before the dish has
 // a picture or the player a chance.) If he is held up, they come anyway.
-const RAID_SPACING_PX = 170;
+// Separate ingress corridors keep the two approaches on opposite sides
+// of the Mule. The second raider can take a wider flank.
+const RAID_OFFSETS = [[-260, -170], [280, 440]];
 const RAID_DEPTH_PX = 120;
-const RAID_MULE_LEAD_PX = 550;
-const RAID_LATEST_MS = 90000;
-// The second raider follows the first by this long. Abreast and together they
-// were One versus Two with a hauler to protect and a pad behind: the first
-// version of this level let them shoot each other down (no IFF, no common net),
-// which is the only reason it ever looked winnable. Now they know each other;
-// the stagger gives the player the first one alone to deal with.
-const RAID_STAGGER_MS = 30000;
+// Give the Mule a head start even on veteran. The deadline only
+// overrides distance if the Mule is held up. The stagger is measured
+// from the actual first launch, so a late lead never compresses the pair.
+const RAID_TIMING = {
+    rookie:  { leadPx: 680, latestMs: 110000, staggerMs: 85000 },
+    regular: { leadPx: 600, latestMs: 100000, staggerMs: 55000 },
+    veteran: { leadPx: 550, latestMs:  90000, staggerMs: 22000 },
+};
 // One goes for the pad, one for the dish. Their route ends short of the
 // target: a raider over the target is the loss, not one parked on it.
-const RAID_TARGETS: { destination: Vector2; name: string }[] = [
-    { destination: { x: PAD_POSITION.x, y: PAD_POSITION.y - 120 }, name: 'THE PAD' },
-    { destination: { x: STATION_POSITION.x - 250, y: STATION_POSITION.y }, name: 'THE DISH' },
+const RAID_TARGETS: Vector2[] = [
+    { x: PAD_POSITION.x, y: PAD_POSITION.y - 120 },
+    { x: STATION_POSITION.x - 250, y: STATION_POSITION.y },
 ];
 // Any raider this close to the pad or the dish has reached it.
 const RAID_TARGET_RADIUS_PX = 260;
@@ -59,12 +62,12 @@ const TRICK_OFFSET_PX = 220;
 // hauler has to make it down.
 export default class Level3 extends CampaignLevel {
     private mule?: Target;
-    private raiders: { ship: Target; name: string }[] = [];
+    private raiders: Target[] = [];
     private muleSpawnAt?: number;
     private muleStart?: Vector2;
     private raidDueAt?: number;
     private muleSeen = false;
-    private raidSeen = false;
+    private readonly raidSeen = new Set<number>();
     // The raiders' common net, and how many of the raid have been launched.
     private raidNet?: FlightDatalink;
     private raidersLaunched = 0;
@@ -91,17 +94,20 @@ export default class Level3 extends CampaignLevel {
         this.muleStart = undefined;
         this.raidDueAt = undefined;
         this.muleSeen = false;
-        this.raidSeen = false;
+        this.raidSeen.clear();
         this.raidNet = undefined;
         this.raidersLaunched = 0;
         this.trickUntil = undefined;
         this.trickExposed = false;
-        // No pickets: they are the raid.
+        // Leave the Mule's path down the middle clear. Each flank has
+        // a rock for breaking a lock before turning back toward the raid.
+        this.placeCover({ x: 980, y: 2450 }, 65);
+        this.placeCover({ x: 1790, y: 2380 }, 75);
     }
 
     protected missionStatus(): string {
         if (!this.mule) return 'TASKING — HOLD BETWEEN THE GAS AND THE PAD';
-        const splashed = this.raiders.filter(r => !r.ship.active).length;
+        const splashed = this.raiders.filter(r => !r.active).length;
         const mule = this.landed.has(this.mule.id) ? 'DOWN' : this.identified.has(this.mule.id) ? 'IDENTIFIED' : 'BOGEY';
         const raid = this.raiders.length > 0 ? `   RAIDERS SPLASHED ${splashed}/${RAID_TARGETS.length}` : '';
         return `TASKING — MULE 2-3: ${mule}${raid}`;
@@ -132,14 +138,14 @@ export default class Level3 extends CampaignLevel {
     }
 
     protected onHostileDestroyed(): void {
-        const left = this.raiders.filter(r => r.ship.active).length;
+        const left = this.raiders.filter(r => r.active).length;
         this.radio?.say('splash', left > 0 ? 'l3-one-left' : 'splash-ack');
         this.checkComplete();
     }
 
     private checkComplete(): void {
         if (!this.mule || !this.landed.has(this.mule.id)) return;
-        if (this.raidersLaunched < RAID_TARGETS.length || this.raiders.some(r => r.ship.active)) return;
+        if (this.raidersLaunched < RAID_TARGETS.length || this.raiders.some(r => r.active)) return;
         this.completeMission('THE DOOR HELD', 'l3-complete', 'l3-complete-2');
     }
 
@@ -148,10 +154,14 @@ export default class Level3 extends CampaignLevel {
 
         if (!this.mule && this.muleSpawnAt !== undefined && now >= this.muleSpawnAt) {
             this.spawnMule();
-            this.raidDueAt = now + RAID_LATEST_MS;
+            this.raidDueAt = now + RAID_TIMING[this.difficulty].latestMs;
         }
         if (this.raidersLaunched === 0 && this.raidDueAt !== undefined && this.raidIsDue(now)) {
-            this.spawnRaid();
+            this.launchRaider(0);
+            this.raidDueAt = now + RAID_TIMING[this.difficulty].staggerMs;
+        } else if (this.raidersLaunched === 1 && this.raidDueAt !== undefined && now >= this.raidDueAt) {
+            this.launchRaider(1);
+            this.raidDueAt = undefined;
         }
 
         // Pop-ups: Disco calls what the dish can hold, when it can hold it —
@@ -163,24 +173,32 @@ export default class Level3 extends CampaignLevel {
                 this.radio?.say('l3-popup-mule');
             }
         }
-        // Each raider is declared the moment the dish holds it, the second
-        // one 30 s after the first.
-        for (const r of this.raiders) if (this.stationTracks(r.ship)) this.declaredHostile.add(r.ship.id);
-        if (!this.raidSeen && this.raiders.some(r => this.stationTracks(r.ship))) {
-            this.raidSeen = true;
-            this.showCommsHud('DISCO — NEW CONTACTS — HOSTILE. CLEARED HOT');
-            this.radio?.say('l3-popup-raid', 'l3-condition-red');
-            // Disco finds their net the moment it has them to listen to.
-            if (this.raidNet) this.station?.interceptNet(this.raidNet);
+        // Launch spacing and detection spacing differ. Announce each new
+        // track once, even if the dish later loses and reacquires it.
+        const held = this.raiders.filter(r => r.active && this.stationTracks(r));
+        const first = this.raidSeen.size === 0;
+        const fresh = held.filter(r => !this.raidSeen.has(r.id));
+        for (const r of fresh) {
+            this.raidSeen.add(r.id);
+            this.declaredHostile.add(r.id);
         }
-        this.runTrick(now);
+        if (fresh.length) {
+            const call = fresh.length === 2 ? 'TWO CONTACTS' : first ? 'SINGLE' : 'NEW CONTACT';
+            this.showCommsHud(`DISCO — ${call} — HOSTILE. CLEARED HOT`);
+            if (fresh.length === 2) this.radio?.say('l3-popup-raid');
+            if (first) {
+                this.radio?.say('l3-condition-red');
+                if (this.raidNet) this.station?.interceptNet(this.raidNet);
+            }
+        }
+        this.runTrick(now, held.length);
 
-        for (const { ship, name } of this.raiders) {
+        for (const ship of this.raiders) {
             if (!ship.active || !ship.body) continue;
             const overPad = Phaser.Math.Distance.Between(ship.x, ship.y, PAD_POSITION.x, PAD_POSITION.y) <= RAID_TARGET_RADIUS_PX;
             const overDish = Phaser.Math.Distance.Between(ship.x, ship.y, STATION_POSITION.x, STATION_POSITION.y) <= RAID_TARGET_RADIUS_PX;
             if (overPad || overDish) {
-                this.failMission(`RAIDERS REACHED ${overPad ? 'THE PAD' : name}`, 'l3-fail-raid');
+                this.failMission(`RAIDERS REACHED ${overPad ? 'THE PAD' : 'THE DISH'}`, 'l3-fail-raid');
                 return;
             }
         }
@@ -190,20 +208,20 @@ export default class Level3 extends CampaignLevel {
     // to lose by it: both flying and armed, the player already hunting them (one of
     // them hears its radar), and Disco reading the net. The story event is here;
     // the lie itself lives on the net, where only an eavesdropper sees it.
-    private runTrick(now: number): void {
+    private runTrick(now: number, held: number): void {
         if (this.trickUntil !== undefined) {
             if (now < this.trickUntil || this.trickExposed) return;
             this.trickExposed = true;
             this.radio?.say('l3-trick-over');
             return;
         }
-        const lead = this.raiders[0]?.ship;
-        if (!this.raidNet || !this.raidSeen || this.raiders.length < RAID_TARGETS.length || !lead) return;
+        const lead = this.raiders[0];
+        if (!this.raidNet || held < RAID_TARGETS.length || !lead) return;
         const key = String(this.player?.id);
         const armed = (ship: Target) => ship.active && ship.body
             && ship.radar.getWeaponLoad('VIM-220') + ship.radar.getWeaponLoad('VIM-177') > 0;
-        if (!this.raiders.every(r => armed(r.ship))) return;
-        if (!this.raiders.some(r => r.ship.radar.rwrReceiver.getRwrSources().includes(key))) return;
+        if (!this.raiders.every(armed)) return;
+        if (!this.raiders.some(r => r.radar.rwrReceiver.getRwrSources().includes(key))) return;
 
         const abeam = Phaser.Math.DegToRad(lead.angle + 90);
         this.trickUntil = now + TRICK_MS;
@@ -218,7 +236,7 @@ export default class Level3 extends CampaignLevel {
         if (now >= (this.raidDueAt ?? Infinity)) return true;
         const mule = this.mule;
         if (!mule?.active || !mule.body || !this.muleStart) return true;
-        return Phaser.Math.Distance.Between(mule.x, mule.y, this.muleStart.x, this.muleStart.y) >= RAID_MULE_LEAD_PX;
+        return Phaser.Math.Distance.Between(mule.x, mule.y, this.muleStart.x, this.muleStart.y) >= RAID_TIMING[this.difficulty].leadPx;
     }
 
     private spawnMule(): void {
@@ -234,22 +252,28 @@ export default class Level3 extends CampaignLevel {
             type: 'cargo',
             side: 'friendly',
             route: [exit, MULE_LANDING],
-        }), 'MULE 2-3');
-    }
-
-    private spawnRaid(): void {
-        this.launchRaider(0);
-        this.time.delayedCall(RAID_STAGGER_MS, () => {
-            if (!this.outcome) this.launchRaider(1);
-        });
+        }), 'MULE 2-3', MULE_LANDING);
     }
 
     private launchRaider(i: number): void {
-        const { destination, name } = RAID_TARGETS[i];
-        const along = MULE_ALONG_PX + (i === 0 ? -RAID_SPACING_PX : RAID_SPACING_PX);
-        const ship = this.spawnRaider(along, RAID_DEPTH_PX, destination);
+        const destination = RAID_TARGETS[i];
+        const [min, max] = RAID_OFFSETS[i];
+        const along = MULE_ALONG_PX + this.layout.between(min, max);
+        // Rookie gets a deliberate lead pilot who holds his track and
+        // leaves his jammer off. The flanker keeps its usual doctrine.
+        const rookieLead = i === 0 && this.difficulty === 'rookie';
+        const ship = this.spawnRaider(along, RAID_DEPTH_PX, destination, rookieLead ? 'grinder' : undefined);
+        // At full commit range the first TWS shot often arrives before
+        // the player can respond. Teach the lock warning on the lead;
+        // the second ship still carries fire-and-forget rounds.
+        if (i === 0 && this.difficulty === 'regular') {
+            ship.radar.setLoadout({
+                'VIM-177': { ...targetShipSettings.LOADOUT['VIM-177'], active: true },
+                'VIM-220': { load: 0, active: false },
+            });
+        }
         this.setCallsign(ship, `RAIDER ${i + 1}`);
-        this.raiders.push({ ship, name });
+        this.raiders.push(ship);
         this.raidersLaunched++;
         this.raidNet = this.linkElement([ship], this.raidNet);
     }

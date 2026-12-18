@@ -47,9 +47,10 @@ function screePoint(bearingDeg: number, offsetPx = 0): Vector2 {
 const SCREE_ARC: Vector2[] = [];
 for (let deg = SCREE_FROM_DEG; deg <= SCREE_TO_DEG; deg += SCREE_STEP_DEG) SCREE_ARC.push(screePoint(deg));
 
+const TRAFFIC_LANDING = { x: PAD_POSITION.x + 50, y: PAD_POSITION.y + 50 };
 const TRAFFIC_ROUTE: Vector2[] = [
     ...SCREE_ARC,
-    { x: PAD_POSITION.x + 50, y: PAD_POSITION.y + 50 },
+    TRAFFIC_LANDING,
 ];
 // Nearest first; each with its call sign and what it says when the player
 // puts eyes on it. (Mule 2-3 is late. Mule 2-3 is always late.) They come down
@@ -60,7 +61,10 @@ const TRAFFIC: { start: Vector2; callsign: string; reply: RadioLineKey }[] = [
     { start: { x: TRAFFIC_LANE_X, y: 600 }, callsign: 'MULE 2-2', reply: 'l1-mule22' },
     { start: { x: TRAFFIC_LANE_X, y: 150 }, callsign: 'MULE 2-4', reply: 'l1-mule24' },
 ];
-const TRAFFIC_SPEED = 0.15;
+// Keep the notch geometry fixed. At 60 Hz the 450 px gaps give
+// roughly 58, 50 and 45 seconds between ships at the same point.
+const TRAFFIC_SPEED = { rookie: .13, regular: .15, veteran: .165 };
+const FINAL_APPROACH_PX = 550;
 
 // Campaign — Level 1, "Mule Train". The ship sits powered down on the pad;
 // the player brings it to life with the cold-start procedure (BAT, ENG1, ENG2,
@@ -95,7 +99,7 @@ export default class Level1 extends CampaignLevel {
     }
 
     protected briefingMessage(): string {
-        return 'LEVEL 1 — MULE TRAIN. Cold ship on the pad: run BAT, ENG1, ENG2, SYS. Tasking: friendly cargo traffic is inbound from the north to this pad. Radar cannot tell friend from bogey — close to visual range and identify each one. Disco (cyan datalink) calls new contacts and answers C with a bogey dope. The gas band to the west is a no-go line: Disco has no picture behind it and hostile pickets hold there. If a picket tracks you, or you shoot the traffic, the mission is over. Your RWR rings for every radar that touches you, the haulers\' included: a tone from the west is a picket\'s. Your hull is bigger than theirs, and a bigger hull is seen from further off. The lane swings through the Scree, the rock field east of Disco, square across the dish\'s beam: a radar throws out what crosses it among rocks (the Doppler notch), so Disco will lose them there. Look from where they fly at you.';
+        return `LEVEL 1 — MULE TRAIN. Cold ship on the pad: run BAT, ENG1, ENG2, SYS. Tasking: friendly cargo traffic is inbound from the north to this pad. Radar cannot tell friend from bogey — identify each one visually before it comes within ${FINAL_APPROACH_PX} px of the pad. Disco (cyan datalink) calls new contacts and answers C with a bogey dope. The gas band to the west is a no-go line: Disco has no picture behind it and hostile pickets hold there. If a picket tracks you, or you shoot the traffic, the mission is over. Your RWR rings for every radar that touches you, the haulers' included: a tone from the west is a picket's. Your hull is bigger than theirs, and a bigger hull is seen from further off. The lane swings through the Scree, the rock field east of Disco, square across the dish's beam: a radar throws out what crosses it among rocks (the Doppler notch), so Disco will lose them there. Look from where they fly at you.`;
     }
 
     protected buildMission(): void {
@@ -105,7 +109,6 @@ export default class Level1 extends CampaignLevel {
         this.screeCalled = false;
         this.spawnPickets(4);
         this.buildScree();
-        this.spawnTraffic();
     }
 
     // The rock field the lane runs through. Terrain like any other: it
@@ -134,23 +137,33 @@ export default class Level1 extends CampaignLevel {
                 x: start.x,
                 y: start.y,
                 direction: 90,
-                speed: TRAFFIC_SPEED,
+                speed: TRAFFIC_SPEED[this.difficulty],
                 type: 'cargo',
                 side: 'friendly',
                 route: TRAFFIC_ROUTE,
-            }), callsign);
+            }), callsign, TRAFFIC_LANDING);
             this.replies.set(cargo.id, reply);
         }
     }
 
     protected missionStatus(): string {
+        if (this.airborneAt === undefined) return 'LAUNCH TO BEGIN TRAFFIC IDENTIFICATION';
         const seen = this.friendlies.filter(cargo => this.identified.has(cargo.id)).length;
-        return `TASKING — VID INBOUND TRAFFIC ${seen}/${this.friendlies.length}   NO-GO WEST OF THE GAS`;
+        return `VID ${seen}/${this.friendlies.length} BEFORE FINAL (${FINAL_APPROACH_PX} PX FROM PAD)   NO-GO WEST OF GAS`;
     }
 
     // Disco tells the player once when a hauler it has been holding fades out
     // in the Scree: it is not gone, it is in the notch — of the dish's radar.
     protected updateMission(_player: PlayerShip): void {
+        // Once a hauler is on final the patrol can no longer intercept it.
+        for (const cargo of this.friendlies) {
+            if (!cargo.active || this.identified.has(cargo.id)) continue;
+            const distance = Phaser.Math.Distance.BetweenPoints(cargo, PAD_POSITION);
+            if (distance <= FINAL_APPROACH_PX) {
+                this.failMission(`${this.callsignOf(cargo)} ON FINAL UNIDENTIFIED`, 'l1-fail-unidentified');
+                return;
+            }
+        }
         if (this.screeCalled) return;
         let lostOne = false;
         for (const cargo of this.friendlies) {
@@ -185,6 +198,7 @@ export default class Level1 extends CampaignLevel {
     }
 
     protected onAirborne(): void {
+        this.spawnTraffic();
         this.radio?.say('l1-airborne', 'l1-tasking');
     }
 
@@ -193,17 +207,6 @@ export default class Level1 extends CampaignLevel {
         this.radio?.say('l1-vid', ...(reply ? [reply] : []));
         if (this.friendlies.every(cargo => this.identified.has(cargo.id))) {
             this.completeMission('ALL INBOUND TRAFFIC IDENTIFIED', 'l1-complete', 'l1-complete-2');
-        }
-    }
-
-    // The traffic is down. If the player never put eyes on every hauler the
-    // tasking can no longer be done, and the mission would otherwise sit open
-    // forever with no verdict - and, since a mission is left through its
-    // verdict, no way out but closing the game.
-    protected onFriendlyLanded(): void {
-        if (this.friendlies.every(cargo => this.landed.has(cargo.id))
-            && !this.friendlies.every(cargo => this.identified.has(cargo.id))) {
-            this.failMission('TRAFFIC LANDED UNIDENTIFIED', 'l1-fail-unidentified');
         }
     }
 

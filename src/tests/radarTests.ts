@@ -1,10 +1,18 @@
 import Phaser from 'phaser';
+import { estimateLaunch } from '../radar/systems/modules/launchEnvelope';
+import { Antenna } from '../radar/systems/modules/antenna';
+import { CfarDetector } from '../radar/systems/modules/cfarDetector';
+import { playerShipSettings, world } from '../settings';
+import { skirmishRocks, skirmishStarts } from '../scenes/layout';
+import { MissileGuidance } from '../radar/systems/modules/missileGuidance';
 import { ActiveRadarMissile } from '../entities/missiles';
 import { GameTest, TestContext } from './testHarness';
 import {
-    decoySettings, JAMMER_DURATION_MS, JAMMER_MASKING_FACTOR, RADAR_DEFAULT_RANGE_PX, SIM_STEP_MS, STT_ACQUISITION_FRAMES,
+    MISSILE_RADAR_MAX_MISSED_LOCK_FRAMES, decoySettings, JAMMER_DURATION_MS, JAMMER_MASKING_FACTOR, RADAR_DEFAULT_RANGE_PX, SIM_STEP_MS, STT_ACQUISITION_FRAMES,
 } from '../radar/data/radarGameSettings';
-import { gasTransmission } from '../radar/data/signalPath';
+import { MissileRadar } from '../radar/systems/modules/missileRadar';
+import { Ray } from '../physics/ray';
+import { chaffTransmission, gasTransmission } from '../radar/data/signalPath';
 import type { GasVolume } from '../radar/data/types';
 import { RWR_SEEKER_KEY_PREFIX } from '../radar/systems/modules/rwr';
 import { Target } from '../entities/ship';
@@ -67,12 +75,12 @@ const GAS_TEST_DENSITY = 0.4;
 // reference echo at the rated range (JAMMER_POWER in radarGameSettings); the
 // echo grows as the fourth power of closing range while the burst only
 // strengthens as the square, so at 0.8x the burst comfortably wins the J/S
-// contest and the sweep is rewritten, while at 0.45x the same hull's echo
+// contest and its echo is displaced, while at 0.45x the same hull's echo
 // burns through. The two jamming tests below sit one on each side.
 const JAMMER_RANGE_FACTOR = 0.8;
 const BURNTHROUGH_RANGE_FACTOR = 0.45;
 
-// A jammed sweep is displaced by at least JAMMER_DISTANCE_ERROR_MIN_PX (60) in
+// A jammed echo is displaced by at least JAMMER_DISTANCE_ERROR_MIN_PX (60) in
 // range, so anything nearer than this to the real hull is a genuine return, not
 // the spoof.
 const FAKE_TRACK_MIN_OFFSET_PX = 50;
@@ -417,8 +425,93 @@ const mediumIsPaidOnceEachWay: GameTest = {
     },
 };
 
-// (f) A jamming ship inside the beam rewrites the whole sweep into one coherent
-// false contact, so the player's track sits somewhere the ship is not.
+const isolatedJammer: GameTest = {
+    name: 'Jamming leaves a separate bearing intact',
+    description: 'A burst displaces its own echo while a second drone stays on the correct bearing.',
+    async run(ctx) {
+        const nose = ctx.player.getDirection();
+        const jammer = ctx.scene.spawnDrone({ bearingDeg: nose - 18, rangePx: 560, emitting: true });
+        // A strong echo also checks the converse: it must not burn through
+        // the jammer on the other bearing for the entire sweep.
+        const clear = ctx.scene.spawnDrone({ bearingDeg: nose + 18, rangePx: 280, facingDeg: nose + 108 });
+        ctx.scene.muteFalseAlarms();
+        jammer.radar.activateJammer();
+        const [real, displaced] = await echoSweeps(ctx, [clear, jammer], 5, FAKE_TRACK_MIN_OFFSET_PX);
+        ctx.check('unrelated echo stays on its hull', real >= 3, `${real} sweeps`);
+        ctx.check('no honest echo at the jammer', displaced === 0, `${displaced} sweeps`);
+        ctx.check('a displaced track survives away from the clear hull', ctx.player.radar.getTracks().some(
+            track => Phaser.Math.Distance.BetweenPoints(track.pos, clear) > 100,
+        ));
+    },
+};
+
+const shadowedJammer: GameTest = {
+    name: 'Terrain shadows a jammer strobe',
+    description: 'An active jammer behind a solid rock cannot paint the receiver.',
+    async run(ctx) {
+        const bearingDeg = ctx.player.getDirection();
+        const jammer = ctx.scene.spawnDrone({ bearingDeg, rangePx: 560, emitting: true });
+        ctx.scene.spawnAsteroid({ bearingDeg, rangePx: 300, radiusPx: 75 });
+        jammer.radar.activateJammer();
+        await ctx.frames(FRAMES_PER_SWEEP);
+        ctx.check('burst is active', jammer.radar.jammer.isActive());
+        ctx.check('no jammer strobe', !ctx.player.radar.rwrReceiver.getRwrSignals().some(s => s.isJammer));
+    },
+};
+
+const staggeredLaunches: GameTest = {
+    name: 'Staggered launches have independent flight limits',
+    description: 'Two rounds launched half a second apart expire at their own flight limits.',
+    async run(ctx) {
+        const guidance = new MissileGuidance();
+        const launch = () => ctx.scene.add.sarhMissile({ x: 300, y: 300, dirX: 1, dirY: 0 });
+        const first = launch();
+        let rounds = [first];
+        const advance = (ticks: number) => {
+            for (let i = 0; i < ticks; i++) {
+                guidance.update(rounds, SIM_STEP_MS, {
+                    sttTrack: null, tracks: [], remoteTracks: [], targets: [], irSources: [],
+                    decoyCircles: [], gasVolumes: [], terrain: [], datalink: null, now: ctx.scene.time.now,
+                });
+            }
+        };
+        advance(30);
+        const second = launch();
+        rounds = [first, second];
+        advance(Math.round(first.lifetime * 1000 / SIM_STEP_MS) - 31);
+        ctx.check('both missiles coast through the penultimate tick', first.active && second.active);
+        advance(1);
+        ctx.check('only the first expires', !first.active && second.active);
+        advance(29);
+        ctx.check('second still has its last tick', second.active);
+        advance(1);
+        ctx.check('second expires exactly 30 ticks later', !second.active);
+    },
+};
+
+const detachedMissiles: GameTest = {
+    name: 'Missile clocks survive launcher destruction',
+    description: 'Rounds with different remaining lifetimes keep separate ages and the autonomous seeker still sees the player.',
+    async run(ctx) {
+        const owner = ctx.scene.spawnDrone({ bearingDeg: -90, rangePx: 400 });
+        const launch = () => ctx.scene.add.activeRadarMissile({
+            owner, x: ctx.player.x, y: ctx.player.y - 180, dirX: 0, dirY: 1,
+        });
+        const first = launch();
+        const second = launch();
+        owner.destroy();
+        first.missileRadar.activate();
+        first.missileAge = first.lifetime - 0.5;
+        await ctx.frames(2);
+        ctx.check('seeker acquires after launcher loss', first.missileRadar.getLockedTargetId() === ctx.player.id);
+        ctx.check('separate flight times', Math.abs(first.missileAge - second.missileAge - (first.lifetime - 0.5)) < 1e-6);
+        await ctx.waitUntil(() => !first.active, 180);
+        ctx.check('first round expired at its flight limit', !first.active && first.missileAge === first.lifetime);
+        ctx.check('second round still flies', second.active && second.missileAge >= 0.5 - 1e-9);
+    },
+};
+
+// A jammer displaces the echoes on the pulses that paint it.
 const jammingShipShowsAsFalseTrack: GameTest = {
     name: 'Jamming ship shows as a displaced false track',
     description: 'A drone with its jammer running and its cone on the player is tracked, '
@@ -1115,7 +1208,351 @@ function watchRwr(ctx: TestContext, drone: Target, onWarned: () => void): () => 
     return () => ctx.scene.events.off(Phaser.Scenes.Events.POST_UPDATE, sample);
 }
 
+const evolvingChaff: GameTest = {
+    name: 'Chaff blooms, drifts, disperses and outlives its dispenser',
+    description: 'Both sensors see a fading volume. A dense cloud still passes a close, strong return.',
+    async run(ctx) {
+        const drone = ctx.scene.spawnDrone({ bearingDeg: -90, rangePx: 300, facingDeg: -90, speed: 0.1 });
+        drone.deployDecoy();
+        const decoy = drone.getActiveDecoys()[0];
+        const cloud = decoy.getCircle();
+        const start = { y: cloud.y, radius: cloud.radius };
+        drone.destroy();
+        await ctx.frames(5);
+        ctx.check('cloud still updates after hull loss', cloud.radius > start.radius && cloud.y < start.y);
+        const now = ctx.scene.time.now;
+        decoy.update(now + decoySettings.BLOOM_MS);
+        const from = { x: cloud.x, y: cloud.y + 100 };
+        const target = { x: cloud.x, y: cloud.y - 100 };
+        ctx.check('full density gives the configured loss',
+            Math.abs(chaffTransmission(from, target, [cloud]) - decoySettings.ONE_WAY_TRANSMISSION) < 1e-6);
+        decoy.update(now + 5000);
+        const faded = chaffTransmission(from, target, [cloud]);
+        ctx.check('dispersion weakens the screen', cloud.radius > decoySettings.RADIUS
+            && faded > decoySettings.ONE_WAY_TRANSMISSION && faded < 1);
+        decoy.update(now + decoySettings.LIFETIME_MS);
+        ctx.check('expired volume is transparent', chaffTransmission(from, target, [cloud]) === 1);
+    },
+};
+
+const seekerCoast: GameTest = {
+    name: 'Seeker sees through chaff and coasts before reacquisition',
+    description: 'A moving close hull burns through. A nearer crossing return cannot immediately steal its lock.',
+    async run(ctx) {
+        const target = ctx.scene.spawnDrone({ bearingDeg: -90, rangePx: 115, facingDeg: -90, speed: 0.15 });
+        target.deployDecoy();
+        const cloud = target.getActiveDecoys()[0].getCircle();
+        const seeker = new MissileRadar(250, 30);
+        seeker.activate();
+        const step = (other: Target) => seeker.update(ctx.player, -90, SIM_STEP_MS, [other], [cloud]);
+        ctx.check('the cloud is between the seeker and hull', chaffTransmission(ctx.player, target, [cloud]) < 1);
+        ctx.check('strong echo visible', step(target) === target);
+        const crossing = ctx.scene.spawnDrone({ bearingDeg: -90, rangePx: 55, facingDeg: -90, speed: 0.15 });
+        ctx.check('range gate rejects the nearer contact', step(crossing) === null
+            && seeker.getLockedTargetId() === target.id && seeker.getEstimate() !== null);
+        for (let i = 0; i < MISSILE_RADAR_MAX_MISSED_LOCK_FRAMES; i++) step(crossing);
+        ctx.check('search resumes after coast', seeker.getLockedTargetId() === crossing.id);
+    },
+};
+
+const turnAndLock: GameTest = {
+    name: 'VIM-177 turn limit and illumination identity',
+    description: 'An opposite command starts a bounded turn. A new STT lock cannot redirect the round.',
+    async run(ctx) {
+        const missile = ctx.scene.add.sarhMissile({ x: 300, y: 300, dirX: 1, dirY: 0 });
+        missile.missileAge = 3;
+        missile.targetId = 12;
+        const guidance = new MissileGuidance();
+        const step = (id: number) => guidance.update([missile], 100, {
+            sttTrack: { id, pos: { x: 150, y: 300 }, dist: 150, dir: 0, speed: 0,
+                age: 1, lastUpdate: 0, confidence: 1, history: [] },
+            tracks: [], remoteTracks: [], targets: [], irSources: [], decoyCircles: [],
+            gasVolumes: [], terrain: [], datalink: null, now: ctx.scene.time.now,
+        });
+        step(12);
+        const angle = missile.angle;
+        ctx.check('maximum turn in 100 ms', Math.abs(Math.abs(angle) - missile.missileTurnSpeed / 10) < 1e-5);
+        ctx.check('full turn spends 75% extra without accelerating age',
+            Math.abs(missile.motor.turnBurnSeconds - 0.075) < 1e-8 && missile.missileAge === 3.1);
+        step(13);
+        ctx.check('straight recovery adds no steering cost', Math.abs(missile.motor.turnBurnSeconds - 0.075) < 1e-8);
+        ctx.check('a different track leaves the round ballistic', missile.angle === angle);
+    },
+};
+
+const twsSlots: GameTest = {
+    name: 'TWS protects designation and missile support until normal expiry',
+    description: 'Four tracks compete for three slots. Two weak tracks have explicit tasks.',
+    async run(ctx) {
+        const radar = ctx.player.radar;
+        ctx.scene.muteFalseAlarms();
+        radar.enterTws();
+        radar.setTracks([310, 390, 460, 530].map((dist, id) => ({
+            id: id + 10, dist, pos: { x: ctx.player.x, y: ctx.player.y - dist },
+            dir: 0, speed: 0, age: 4, lastUpdate: 0, confidence: [0.2, 0.3, 0.9, 0.8][id], history: [],
+        })));
+        radar.cycleDesignation();
+        radar.selectWeapon('VIM-220');
+        ctx.check('shot on first designation', radar.shoot());
+        radar.cycleDesignation();
+        await ctx.waitUntil(() => radar.getTracks().length === 3, 60);
+        const ids = radar.getTracks().map(t => t.id);
+        ctx.check('support, designation and best remaining track retained',
+            ids.length === 3 && [10, 11, 12].every(id => ids.includes(id)), ids.join(','));
+        await ctx.frames(200);
+        ctx.check('priority cannot maintain an absent contact indefinitely', radar.getTracks().length === 0);
+    },
+};
+
+const rayCache: GameTest = {
+    name: 'Ray polygons follow motion and rotation across sensors',
+    description: 'One hull moves between raycasts. Two sensors share the polygon and see the new shape.',
+    async run(ctx) {
+        const drone = ctx.scene.spawnDrone({ bearingDeg: -90, rangePx: 350 });
+        const first = new Ray();
+        const second = new Ray();
+        const line = new Phaser.Geom.Line(ctx.player.x, ctx.player.y, drone.x, drone.y - 100);
+        const before = first.nearestPartHit(line, drone);
+        ctx.check('initial intersection', !!before);
+        drone.setPosition(drone.x + 200, drone.y).setAngle(70);
+        ctx.check('old line now misses', !second.nearestPartHit(line, drone));
+        line.x2 = drone.x;
+        line.y2 = drone.y;
+        const after = second.nearestPartHit(line, drone);
+        ctx.check('same storage at new location', !!after && before?.part === after.part
+            && after.point.x > ctx.player.x + 120);
+    },
+};
+
+const launchLimits: GameTest = {
+    name: 'Launch envelope follows course, boost and turn burn',
+    description: 'Check the analytic straight shots and compare a turning shot with live guidance.',
+    async run(ctx) {
+        const origin = { x: 300, y: 300 };
+        const target = { id: 12, pos: { x: 660, y: 300 }, dist: 360, dir: 0, speed: 0,
+            age: 5, lastUpdate: 0, confidence: 1, history: [] };
+        const straight = estimateLaunch('VIM-177', origin, 0, target, 1)!;
+        ctx.check('straight maximum and TTI', Math.abs(straight.range - 669.6) < 1 && Math.abs(straight.time! - 10.4) < 0.01);
+        const cold = estimateLaunch('VIM-177', origin, 0, { ...target, speed: 0.1 }, 1)!;
+        const hot = estimateLaunch('VIM-177', origin, 0, { ...target, speed: 0.1, dir: 180 }, 1)!;
+        ctx.check('closing can extend launch distance beyond motor travel',
+            Math.abs(hot.range - 783.6) < 1 && Math.abs(hot.time! - 374.4 / 42) < 0.01);
+        ctx.check('receding loses 114 px', Math.abs(cold.range - 555.6) < 1 && Math.abs(cold.time! - 12.48) < 0.01);
+        const crossing = estimateLaunch('VIM-177', origin, 0, { ...target, speed: 0.1, dir: 90 }, 1)!;
+        ctx.check('crossing costs lead and turn fuel', crossing.range < straight.range && crossing.time! > straight.time!);
+        const tws = estimateLaunch('VIM-220', origin, 0, { ...target, speed: 4.8 }, 48)!;
+        ctx.check('TWS sweep units', Math.abs(tws.range - 468) < 1 && Math.abs(tws.time! - 15.5) < 0.01);
+        const ir = estimateLaunch('VIM-90', origin, 0, target, 1)!;
+        ctx.check('shorter IR motor', Math.abs(ir.range - 413.4) < 1 && Math.abs(ir.time! - (360 / 39 + 0.4)) < 0.01);
+        const close = estimateLaunch('VIM-177', origin, 30, { ...target, pos: { x: 370, y: 300 } }, 1)!;
+        ctx.check('boost overshoot inside outer limit', close.range > 70 && close.time === null);
+
+        const turning = estimateLaunch('VIM-177', origin, 30, target, 1)!;
+        const m = ctx.scene.add.sarhMissile({ ...origin, dirX: Math.cos(Math.PI / 6), dirY: 0.5 });
+        m.targetId = target.id;
+        const guidance = new MissileGuidance();
+        for (let frame = 0; frame < 1140 && m.active && m.x < target.pos.x; frame++) {
+            guidance.update([m], SIM_STEP_MS, {
+                sttTrack: target, tracks: [], remoteTracks: [], targets: [], irSources: [],
+                decoyCircles: [], gasVolumes: [], terrain: [], datalink: null, now: ctx.scene.time.now,
+            });
+            if (m.active) m.setPosition(m.x + m.direction.x * m.missileSpeed, m.y + m.direction.y * m.missileSpeed);
+        }
+        ctx.check('turning estimate follows actual guidance', turning.range < straight.range && m.active
+            && Math.abs(m.y - target.pos.y) < 1 && Math.abs(m.missileAge - turning.time!) < 0.1);
+        m.destroy();
+    },
+};
+
+const escapeZone: GameTest = {
+    name: 'No-escape zone checks a turn away and a close overshoot',
+    description: 'Compare the HUD with VIM-177 guidance against a target turning from inbound to outbound at cruiser rate.',
+    async run(ctx) {
+        const origin = { x: 300, y: 300 };
+        const target = { id: 12, pos: { x: 660, y: 300 }, dist: 360, dir: 0, speed: 0,
+            age: 5, lastUpdate: 0, confidence: 1, history: [] };
+        for (const [weapon, limit] of [['VIM-177', 555.6], ['VIM-220', 468], ['VIM-90', 347.4]] as const) {
+            const stopped = estimateLaunch(weapon, origin, 0, target, 1)!;
+            ctx.check(weapon + ' allows a stopped target to flee at cruise',
+                Math.abs(stopped.noEscapeRange! - limit) < 1 && stopped.noEscapeRange! <= stopped.range);
+        }
+        const outbound = estimateLaunch('VIM-220', origin, 0, { ...target, speed: 4.8 }, 48)!;
+        ctx.check('TWS already outbound at cruise', outbound.insideNoEscape && outbound.noEscapeRange === outbound.range);
+        const overshoot = estimateLaunch('VIM-177', origin, 30, { ...target, pos: { x: 370, y: 300 } }, 1)!;
+        ctx.check('no green light in a boost blind spot', overshoot.noEscapeRange! > 70 && !overshoot.insideNoEscape);
+
+        for (const dist of [400, 700]) {
+            const track = { ...target, pos: { x: origin.x + dist, y: origin.y }, dist, dir: 180, speed: 0.1 };
+            const cue = estimateLaunch('VIM-177', origin, 0, track, 1)!;
+            const m = ctx.scene.add.sarhMissile({ ...origin, dirX: 1, dirY: 0 });
+            m.targetId = track.id;
+            const guidance = new MissileGuidance();
+            let hit = false;
+            for (let frame = 0; frame < 1140 && m.active; frame++) {
+                track.dir = Math.max(0, track.dir - 0.3);
+                const angle = Phaser.Math.DegToRad(track.dir);
+                track.pos.x += track.speed * Math.cos(angle);
+                track.pos.y += track.speed * Math.sin(angle);
+                guidance.update([m], SIM_STEP_MS, {
+                    sttTrack: track, tracks: [], remoteTracks: [], targets: [], irSources: [],
+                    decoyCircles: [], gasVolumes: [], terrain: [], datalink: null, now: ctx.scene.time.now,
+                });
+                if (!m.active) break;
+                m.setPosition(m.x + m.direction.x * m.missileSpeed, m.y + m.direction.y * m.missileSpeed);
+                if (Math.hypot(m.x - track.pos.x, m.y - track.pos.y) < 1) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (m.active) m.destroy();
+            ctx.check('steady intercept at ' + dist + ' px', cue.time !== null);
+            ctx.check('turn-away at ' + dist + ' px', hit === (dist === 400) && cue.insideNoEscape === hit
+                && cue.noEscapeRange! > 400 && cue.noEscapeRange! < 700, JSON.stringify(cue));
+        }
+    },
+};
+
+const launchSelection: GameTest = {
+    name: 'Launch envelope follows the next eligible track',
+    description: 'A designated TWS shot hands the cue back to the nearest free track.',
+    async run(ctx) {
+        const radar = ctx.player.radar;
+        radar.enterTws();
+        radar.selectWeapon('VIM-220');
+        radar.setTracks([310, 390].map((dist, id) => ({
+            id: id + 10, dist, pos: { x: ctx.player.x, y: ctx.player.y - dist },
+            dir: 0, speed: 0, age: 4, lastUpdate: 0, confidence: 1, history: [],
+        })));
+        radar.cycleDesignation();
+        radar.cycleDesignation();
+        ctx.check('designation', radar.getLaunchEnvelope()?.trackId === 11);
+        ctx.check('launched', radar.shoot());
+        ctx.check('nearest free', radar.getLaunchEnvelope()?.trackId === 10);
+        radar.addVim220Waypoint({ x: ctx.player.x, y: ctx.player.y - 100 });
+        ctx.check('route suppresses estimate', radar.getLaunchEnvelope() === null);
+        radar.clearVim220Waypoints();
+        radar.enterRws();
+        ctx.check('search has no fire solution', radar.getLaunchEnvelope() === null);
+    },
+};
+
+const motorBudget: GameTest = {
+    name: 'VIM-177 thrust, coast and energy bleed',
+    description: 'Check the same throttle and steering sequence at 30 and 60 Hz.',
+    async run(ctx) {
+        for (const hz of [30, 60]) {
+            const m = ctx.scene.add.sarhMissile({ x: 300, y: 300, dirX: 1, dirY: 0 });
+            m.targetId = 12;
+            const guidance = new MissileGuidance();
+            const fly = (seconds: number, turning = false) => {
+                for (let i = 0; i < seconds * hz && m.active; i++) {
+                    const aim = Math.atan2(m.direction.y, m.direction.x) + Math.PI / 2;
+                    const pos = { x: 300 + 150 * Math.cos(aim), y: 300 + 150 * Math.sin(aim) };
+                    guidance.update([m], 1000 / hz, {
+                        sttTrack: turning ? { id: 12, pos, dist: 150, dir: 0, speed: 0,
+                            age: 1, lastUpdate: 0, confidence: 1, history: [] } : null,
+                        tracks: [], remoteTracks: [], targets: [], irSources: [], decoyCircles: [],
+                        gasVolumes: [], terrain: [], datalink: null, now: ctx.scene.time.now,
+                    });
+                }
+            };
+            const near = (a: number, b: number) => Math.abs(a - b) < 1e-6;
+            ctx.check('launch at 60%', near(m.missileSpeed, 0.36));
+            fly(2, true);
+            ctx.check('straight boost', near(m.missileSpeed, 0.6) && near(m.motor.fuel, 4) && m.angle === 0);
+            fly(3);
+            ctx.check('free coast', !m.motor.firing && near(m.motor.fuel, 4));
+            fly(1, true);
+            ctx.check('hard turn costs thrust and steering', near(m.motor.fuel, 2.25) && near(m.motor.speed, 0.3 + 0.7 * Math.exp(-0.4)));
+            fly(1);
+            ctx.check('one recovery second restores 12% of rated speed', near(m.motor.speed, 0.42 + 0.7 * Math.exp(-0.4))
+                && near(m.motor.fuel, 1.25));
+            fly(1);
+            ctx.check('recovery stops at rated speed', near(m.motor.speed, 1) && near(m.motor.fuel, 2.25 - 0.7 * (1 - Math.exp(-0.4)) / 0.12));
+            fly(1.5, true);
+            const drySpeed = m.missileSpeed;
+            fly(1);
+            ctx.check('coast on empty', m.active && near(m.motor.fuel, 0) && near(m.missileSpeed, drySpeed));
+            fly(4, true);
+            ctx.check('turning on empty drains remaining speed at ' + hz + ' Hz', !m.active && m.missileAge < m.lifetime);
+        }
+    },
+};
+
+const scanBudget: GameTest = {
+    name: 'TWS dwell timing and gas coverage',
+    description: 'Extra pulses cost one tick each. Moving gas changes the floor across its full spine.',
+    async run(ctx) {
+        const antenna = new Antenna();
+        const pass = (mode: 'tws' | 'rws') => {
+            const angles: number[] = [];
+            for (let i = 0; i < 100; i++) {
+                const pulse = antenna.update(mode, 0);
+                angles.push(pulse.direction);
+                if (pulse.sweepComplete) break;
+            }
+            return angles;
+        };
+        pass('tws');
+        const bearings = [15.25, 0, -12.1];
+        antenna.scheduleDwells(bearings);
+        const pulses = pass('tws');
+        ctx.check('three directed pulses', pulses.length === 48 && bearings.every(b => pulses.includes(b)));
+        ctx.check('no lingering dwell', pass('tws').length === 45);
+        pass('rws');
+        ctx.check('normal RWS cadence', pass('rws').length === 60);
+
+        const detector = new CfarDetector();
+        const line = new Phaser.Geom.Line(0, 0, 1000, 0);
+        detector.setGasVolumes([{ line, radius: 40, density: 1 }]);
+        const floor = (y: number) => detector.noiseFloorMultiplier({ x: 250, y }, 0);
+        ctx.check('between centre and endpoint', floor(35) > 1 && floor(45) === 1);
+        line.setTo(0, 100, 1000, 100);
+        ctx.check('no stale gas', floor(35) === 1 && floor(100) > 1);
+    },
+};
+
+const openingLayouts: GameTest = {
+    name: 'Skirmish opening clearance',
+    description: 'Seeded fields protect the start, forward lane and other ships.',
+    async run(ctx) {
+        const player = playerShipSettings.START_POSITION;
+        const distance = (p: { x: number; y: number }) => Math.hypot(p.x - player.x, p.y - player.y);
+        let previous = Infinity;
+        for (const difficulty of ['rookie', 'regular', 'veteran'] as const) {
+            const starts = skirmishStarts(difficulty);
+            const ships = Object.values(starts);
+            const { lead, flank } = starts;
+            ctx.check(difficulty + ' staged approach', distance(lead) > RADAR_DEFAULT_RANGE_PX
+                && Math.abs(lead.x - player.x) < (player.y - lead.y) * Math.tan(Math.PI / 6)
+                && distance(flank) > distance(lead) + 70 && distance(flank) < previous);
+            previous = distance(flank);
+            const layout = (seed: number) => skirmishRocks(new Phaser.Math.RandomDataGenerator([String(seed)]),
+                { width: world.WIDTH, height: world.HEIGHT }, player, ships);
+            ctx.check(difficulty + ' repeatable field', JSON.stringify(layout(42)) === JSON.stringify(layout(42)));
+            for (let seed = 0; seed < 100; seed++) {
+                const rocks = layout(seed);
+                const clear = rocks.length === 8
+                    && rocks.some(r => r.position.x > player.x && r.position.y < player.y
+                        && distance(r.position) <= 600 && r.speed <= .04)
+                    && rocks.every(({ position: p, bodyRadius: radius }, i) =>
+                        Math.abs(p.x - player.x) >= 110 + radius && distance(p) >= 400
+                        && ships.every(s => Math.hypot(p.x - s.x, p.y - s.y) >= radius + 150)
+                        && rocks.slice(0, i).every(r => Math.hypot(p.x - r.position.x, p.y - r.position.y)
+                            >= radius + r.bodyRadius + 100));
+                if (!clear) {
+                    ctx.check(difficulty + ' unsafe field ' + seed, false);
+                    return;
+                }
+            }
+            ctx.check(difficulty + ' 100 clear fields', true);
+        }
+    },
+};
+
 export const radarTests: GameTest[] = [
+    launchLimits, escapeZone, launchSelection, motorBudget, scanBudget, openingLayouts,
+    evolvingChaff, seekerCoast, turnAndLock, twsSlots, rayCache,
     rwrWarnsOutsideRadarRange,
     rwrSilentFarOut,
     crossSectionDecidesRange,
@@ -1123,6 +1560,10 @@ export const radarTests: GameTest[] = [
     gasCostsRangeNotSight,
     mediumIsPaidOnceEachWay,
     jammingShipShowsAsFalseTrack,
+    isolatedJammer,
+    shadowedJammer,
+    staggeredLaunches,
+    detachedMissiles,
     jammingBurnsThroughCloseIn,
     jammingBreaksFarLock,
     farLockHoldsUnjammed,

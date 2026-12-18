@@ -1,4 +1,5 @@
 import Phaser from 'phaser';
+import { viableShot } from '../radar/systems/modules/launchEnvelope';
 import { Radar } from '../radar/systems/radar';
 import { Ship, Target } from '../entities/ship';
 import { Track } from '../radar/data/track';
@@ -10,6 +11,7 @@ import type { WorldSize } from '../types';
 import type { Archetype, Difficulty } from './pilot';
 import { Flight, FlightRole, Orders } from './flight';
 import { PilotTiming, rollTiming } from './pilotTiming';
+import { MissileDefense } from './missileDefense';
 import { Countermeasures, JAM_AIM_RANGE_PX } from './countermeasures';
 import { Ambush } from './ambush';
 import { BearingHunt } from './bearingHunt';
@@ -45,14 +47,10 @@ type Personality = 'aggressive' | 'defensive';
 export type UnitActivity = 'active' | 'inactive';
 
 // ── Tunables ───────────────────────────────────────────────────────────────
-// A shot is only worth taking inside the weapon's reach. The scope's ring (700)
-// is further out than a missile flies (nominally 450 for a VIM-220, 504 for a
-// VIM-177), so a pilot that fired the moment a track reached the ring spent
-// rounds that burned out short of the target, and could only hit a target
-// closing head-on. It shoots inside the nominal reach instead (a flight that
-// meets a target at the edge of it, as the sort test sets up, closes the last
-// few px first). Launch on remote is not held to this: it rides the ring.
-const FIRE_RANGE_FRACTION = 1.0;
+// Start the engagement inside the coast limit, leaving room to steer.
+// The trigger checks the current shot again after the pilot's commit delay.
+const FIRE_RANGE_FRACTION = 0.8;
+const SHOT_RECHECK_MS = 250;
 const INVESTIGATE_STT_MIN_AGE = 2;    // wait ~2 scans of a track before locking it
 // Whenever a pilot turns its nose off a contact it holds on its own radar - a
 // crank, a bracket's split - it keeps the contact this far (deg) inside the
@@ -142,6 +140,9 @@ export class AiUnitController {
     private readonly archetype: Archetype;
     private readonly doctrine: ArchetypeDoctrine;
     private readonly level: DifficultyLevel;
+    private readonly difficulty: Difficulty;
+    private recheckAt = 0;
+    private closeUntil = 0;
     // Per-ship variance comes from here, seeded by the ship's id so a scene
     // replays: the global Math.random stream the seeded tests share is never
     // drawn from by a pilot's timing.
@@ -166,6 +167,8 @@ export class AiUnitController {
     private crankSide = 1;             // +1/−1: which way to crank the nose
     private skateUntil = 0;
     private evadeSide = 1;
+    private readonly missileDefense = new MissileDefense();
+    private primaryWarning: RwrContact | null = null;
     // Are we being locked by an enemy fire-control radar? Refreshed from our
     // own RWR every frame before the state rules read it.
     private sttTracked = false;
@@ -182,10 +185,6 @@ export class AiUnitController {
     // This frame's chosen contact is the lead's datalinked track, not one of
     // our own: we are cued onto it but hold nothing ourselves (a silent wing).
     private contactViaLink = false;
-    // ... and this frame's contact is the one the flight's sort gave us, so
-    // our shots are confined to it: the other member's target is not ours to
-    // spend a round on, however near it sits.
-    private contactSorted = false;
     // ... or the contact is the wing's track and only a cue: the lead is
     // pointed at it to go and look, but holds no track of its own to shoot on.
     private contactCueOnly = false;
@@ -293,7 +292,8 @@ export class AiUnitController {
             : params.archetype ?? (Phaser.Math.Between(0, 1) === 0 ? 'hunter' : 'grinder');
         this.doctrine = archetypeSettings[this.archetype];
         this.personality = this.doctrine.personality;
-        this.level = difficultySettings[params.difficulty ?? 'regular'];
+        this.difficulty = params.difficulty ?? 'regular';
+        this.level = difficultySettings[this.difficulty];
         this.rng = new Phaser.Math.RandomDataGenerator([`pilot-${this.ship.id}`]);
         this.timing = rollTiming(this.doctrine, this.level, this.rng);
         this.approachSide = this.rng.pick([-1, 1]);
@@ -450,16 +450,19 @@ export class AiUnitController {
         const engagementTrack = weapon === 'VIM-220' ? (preferredTrack ?? null) : sttTrack;
 
         // Are we being locked by an enemy fire-control radar? (from our RWR)
-        this.sttTracked = radar?.rwrReceiver.getPrimaryRwrContact()?.isLocked ?? false;
+        const signals = radar?.rwrReceiver.getRwrSignals() ?? [];
+        this.primaryWarning = this.missileDefense.observe(signals, now)
+            ?? signals.find(c => c.isLocked) ?? signals[0] ?? null;
+        this.sttTracked = this.primaryWarning?.isLocked ?? false;
         const platform = radar?.rwrReceiver.getPlatformContact();
         if (platform && this.worthHunting(platform)) this.hearEmitter(platform);
         // The reaction latency runs from the moment the warning first sounded.
         if (!this.sttTracked) this.lockHeardAt = null;
         else if (this.lockHeardAt === null) this.lockHeardAt = now;
-        this.senseOpponent(now, preferredTrack);
+        this.senseOpponent(now, preferredTrack, signals);
         this.cm.defendAgainstSeeker(
             now, this.state === AIState.EVADE,
-            radar?.rwrReceiver.getRwrSignals().some(c => c.missile !== undefined && !c.isLocked) ?? false,
+            signals.some(c => c.missile !== undefined && !c.isLocked),
         );
         // Thermal discipline against a weapon that arrives unannounced (A.2/D.1).
         if (this.model.expectsSilentShot() && this.state !== AIState.EVADE) this.runCold();
@@ -515,7 +518,6 @@ export class AiUnitController {
     // while it closes.
     private selectContact(tracks: Track[]): Track | undefined {
         this.contactViaLink = false;
-        this.contactSorted = false;
         this.contactCueOnly = false;
         const best = tracks.reduce<Track | undefined>(
             (top, t) => (!top || t.confidence > top.confidence ? t : top),
@@ -529,7 +531,6 @@ export class AiUnitController {
         const own = assignment && !(this.flightRole === 'wing' && this.orders.silent)
             ? this.flight.ownTrackOn(assignment, tracks)
             : undefined;
-        this.contactSorted = own !== undefined;
         if (this.flightRole === 'lead') {
             // Its own group is not on its radar (a dropout, a sweep not yet
             // round): any other contact will do, but not the one the sort gave
@@ -872,8 +873,7 @@ export class AiUnitController {
     // Feed PlayerModel from what the RWR and the tracks hand us, nothing else:
     // the weapon's signature, whether a lock was heard first, a jamming strobe,
     // and the aspect the contact's track shows it approaching at.
-    private senseOpponent(now: number, track: Track | undefined): void {
-        const signals = this.radar?.rwrReceiver.getRwrSignals() ?? [];
+    private senseOpponent(now: number, track: Track | undefined, signals: RwrContact[]): void {
         this.model.tick(now);
         if (this.sttTracked) this.lastLockSeenAt = now;
         const seeker = signals.some(c => c.missile !== undefined && c.missile !== '7');
@@ -1370,9 +1370,23 @@ export class AiUnitController {
         if (!this.radar) return false;
         this.radar.selectWeapon(weapon);
         if (this.radar.getWeaponLoad(weapon) <= 0 || !this.deconflicted(track)) return false;
-        const fired = this.contactViaLink
-            ? this.radar.shootOnRemote(track)
-            : this.radar.shoot(this.contactSorted ? track : undefined);
+        // Rookie pilots trust the range gate. Regulars require an intercept,
+        // veterans also reserve 10% flight time against an immediate break.
+        const now = this.scene.time.now;
+        if (now < this.recheckAt) return false;
+        this.recheckAt = now + SHOT_RECHECK_MS;
+        const frames = this.contactViaLink
+            ? track.velocityFrames ?? ANTENNA_AZIMUTH_DEG_BY_MODE.tws / ANTENNA_SWEEP_STEP_DEG
+            : this.radar.trackVelocityFrames();
+        if (this.difficulty !== 'rookie' && !viableShot(weapon, this.ship.getPosition(), this.ship.getDirection(),
+            track, frames, this.difficulty === 'veteran')) {
+            // A holding pilot must keep closing while the shot is marginal.
+            this.closeUntil = this.recheckAt + 50;
+            return false;
+        }
+        this.closeUntil = 0;
+        // Don't let automatic TWS selection redirect a screened shot.
+        const fired = this.contactViaLink ? this.radar.shootOnRemote(track) : this.radar.shoot(track);
         if (fired) this.flight?.recordShot(this.ship);
         return fired;
     }
@@ -1426,7 +1440,7 @@ export class AiUnitController {
     // sweep but not against a dwell on one target (decision_tree.md). Kept
     // apart so the evade heading can ask what it is evading.
     private threat(): { bearingDeg: number; kind: 'none' | 'search' | 'lock' | 'missile' } {
-        const rwr = this.radar?.rwrReceiver.getPrimaryRwrContact();
+        const rwr = this.primaryWarning;
         const bearingDeg = rwr?.bearingDeg
             ?? (this.lastTargetPos ? this.bearingTo(this.lastTargetPos) : this.ship.angle);
         if (!rwr) return { bearingDeg, kind: 'none' };
@@ -1465,7 +1479,7 @@ export class AiUnitController {
 
         // Defending with the jammer: nose on the shooter until the burst has
         // had its dwell. The aim point is projected down the bearing.
-        if (this.cm.jamWindowOpen()) {
+        if (threat.kind === 'lock' && this.cm.jamWindowOpen()) {
             this.turnTowardAngle(threatBearing);
             this.cm.jam(this.pointDown(threatBearing, JAM_AIM_RANGE_PX));
             return;
@@ -1486,6 +1500,14 @@ export class AiUnitController {
             // Chosen EVADE under a mere search: beam in the clutter if there is some.
             const notch = this.cover.notch({ bearingDeg: threatBearing }, this.cm.recentClouds(now), now);
             if (notch) { this.turnTowardAngle(notch.headingDeg); return; }
+        }
+
+        if (this.ship.shipType !== 'cargo' && !this.ship.isCrippled()) {
+            const turn = this.missileDefense.heading(now, this.ship.angle, this.evadeSide, this.difficulty);
+            if (turn !== null) {
+                this.turnTowardAngle(turn);
+                return;
+            }
         }
 
         // Defensive runs cold; aggressive beams (perpendicular) to keep the
@@ -1662,6 +1684,7 @@ export class AiUnitController {
     // lock is at its weakest. A contact that does not come is closed on.
     private holdRange(track: Track, weapon: 'VIM-220' | 'VIM-177'): void {
         const now = this.scene.time.now;
+        if (now < this.closeUntil) return;
         if (now - this.holdSeenAt > HOLD_WAIT_MS) this.holdWaitSince = null;
         this.holdSeenAt = now;
         const reach = this.reachPx(weapon);

@@ -152,6 +152,14 @@ landing setting.
   nose and that bearing. It uses the RWR's bearing alone, as a real pilot's
   would: not where the enemy actually is.
 
+## Campaign encounters
+
+- **Mule Train** starts the convoy when you leave the pad. Approach the Scree from the south and get a visual ID on each Mule before it comes within 550 px of the pad. Higher difficulty gives you less time between ships.
+- **Shepherd** gives you a short head start once the tow line is fast. The rock west of the direct tow route can mask you from the southern approach. Leave enough room for Lantern to swing behind you.
+- **Backdoor** gives the Mule a head start, then sends two raiders through separate lanes. Higher difficulty shortens both the head start and the gap between raiders. On Regular, the first raider needs to hold a radar lock for its VIM-177s. The second can launch VIM-220s without that warning. The rocks flank the Mule’s route. Use them to break a lock, and check both the pad and the dish when you turn back.
+
+A retry keeps the same picket positions and raid lanes. Disco calls contacts as it tracks them, so the timing of those calls can change between attempts.
+
 ## Landing and collisions
 
 Terrain is solid. What happens when your hull meets it depends on how fast you
@@ -296,12 +304,67 @@ radar; rocks block it outright.
 
 ---
 
+## Missile energy and defensive turns
+
+Missiles launch at 60% of top speed and accelerate straight for two seconds.
+At top speed the motor shuts off. A missile with a dark exhaust can still hit
+you. Turning costs fuel and speed, and the motor fires again to recover speed.
+After boost, a full-rate turn lasting one second can take a missile from
+top speed to about 77%. Even with fuel, recovering that speed takes nearly
+two seconds of straight flight.
+
+If you have room, try to force a second turn before the missile recovers. Once its
+fuel runs out it can coast, but each turn slows it down permanently. The
+round expires at 30% of rated speed or at its flight limit, whichever comes first.
+
+| Missile | Fuel at launch (full-thrust seconds) | Flight limit | Straight travel |
+| --- | ---: | ---: | ---: |
+| VIM-177 | 6 | 19 s | 670 px |
+| VIM-220 | 6 | 20 s | 588 px |
+| VIM-90 | 4 | 11 s | 413 px |
+
+Watch how opponents react to the same warnings. With no cover, rookies keep
+their usual escape heading. Regulars angle away from a missile warning.
+Veterans reverse across that outbound course to force repeated corrections.
+When a VIM-220 seeker stays locked, regulars and veterans make a late turn
+based on how long they have heard the lock. They can mistime it, especially
+against a short-range launch. A silent infrared missile gives no such warning.
+
+For radar-guided shots, rookies rely on range. Regular pilots check whether
+the missile can intercept you on your current course. Veterans also check
+whether you could turn away immediately and leave them less than 10% of
+the missile's flight time in reserve. Passive IRST gives pilots only a bearing,
+so infrared shots still depend on seeker acquisition.
+
 ## Reading the HUD
 
 - **Contact boxes** — tracked targets. Red = your STT lock.
 - **Cone-edge readout** — active weapon name, remaining rounds, current range,
   and **RADAR ACTIVE** once the last VIM-220 fired has its seeker up (right
   edge of the cone).
+- **MAX** is how far the selected missile flies straight, in pixels. The
+  green line shows this distance along your nose.
+- **EST** is the estimated farthest launch distance along the target bearing.
+  A closing target can start beyond MAX and fly into reach. A retreating
+  target needs a closer shot. Turning costs extra fuel.
+- A **cyan bracket** marks EST when the current shot has a predicted intercept.
+  **TTI** gives the time to intercept in seconds if you fire now. An **amber
+  bracket** and **NO SOL** mean the predicted shot misses. Even inside EST,
+  a close target can slip past during the two-second straight boost.
+  Point your nose closer to the target or open up space for the turn.
+- **NEZ** (no-escape zone) marks the estimated launch limit in pixels if the
+  target immediately turns away. The green diamond fills and the readout
+  shows **IN** when the current shot intercepts both a steady target and
+  one that turns away. A hollow diamond and **OUT** mean at least one
+  prediction misses. A cyan bracket with **OUT** means a turn could still
+  defeat the shot. The diamond is omitted if no escape limit can be found.
+  The estimate assumes a cruiser turn of 18°/s at the greater of tracked
+  speed and 6 px/s. A stopped contact can depart directly away.
+- The estimate needs a settled STT lock (VIM-177 or VIM-90) or an eligible
+  TWS track (VIM-220). In TWS it follows your next shot, skipping targets
+  already engaged. Bearing-only IRST and waypoint routes have no estimate.
+  Both predictions assume successful guidance.
+  Check for obstructions, countermeasures and seeker lock before firing.
 - **Jammer status** — on the **left** edge of the cone: green `JAM RDY` when
   available, red `JAM 9s` counting down while active, grey `JAM CD 14s` during
   cooldown.

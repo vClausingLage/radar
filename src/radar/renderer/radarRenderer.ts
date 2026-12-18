@@ -2,6 +2,7 @@ import Phaser from "phaser";
 import { Track, iffStateOf } from "../../radar/data/track";
 import { Loadout } from "../data/types";
 
+import type { LaunchEnvelope } from "../systems/modules/launchEnvelope";
 import { Pulse } from "../systems/modules/emitter";
 import { Vector2 } from "../../types";
 import {
@@ -61,6 +62,7 @@ export type RadarRendererFrame = {
   // countdown to show.
   vim220TimeToActive?: number | null;
   missileRange?: number | null;
+  envelope?: LaunchEnvelope | null;
   jammerStatus?: JammerHudStatus | null;
   vim220WaypointAlpha?: number;
   // Transmitter silent (EMCON, IRST): the range readout is replaced by this
@@ -167,7 +169,15 @@ export class RadarRenderer {
           loadoutText += `${missileType}\n ${missileData.load} `;
         }
       }
-      // The last-fired VIM-220's seeker is up: say so beneath the loadout.
+      if (frame.missileRange != null) loadoutText += ` MAX ${Math.round(frame.missileRange)}`;
+      if (frame.envelope) {
+        const { range, time, noEscapeRange, insideNoEscape } = frame.envelope;
+        const status = time === null ? 'NO SOL' : `TTI ${time.toFixed(1)}s`;
+        loadoutText += `\n EST ${Math.round(range)}  ${status}`;
+        if (noEscapeRange !== null) {
+          loadoutText += `\n NEZ ${Math.round(noEscapeRange)}  ${insideNoEscape ? "IN" : "OUT"}`;
+        }
+      }
       if (vim220TimeToActive === 0) loadoutText += `\n RADAR ACTIVE`;
       if (this.activeLoadout) {
         this.activeLoadout.setText(`\n\n\n ${loadoutText}`);
@@ -486,6 +496,34 @@ export class RadarRenderer {
       this.renderMissileRange(graphics, radarPosition, facing, missileRange);
     }
 
+    // A bracket on the target bearing marks the estimated launch limit.
+    // End ticks point inward, toward the shooter.
+    if (frame.envelope) {
+      const { bearing, range, time, noEscapeRange, insideNoEscape } = frame.envelope;
+      const dx = Math.cos(bearing), dy = Math.sin(bearing);
+      const x = radarPosition.x + dx * range, y = radarPosition.y + dy * range;
+      graphics.lineStyle(2, time === null ? 0xffb547 : 0x54eaff, 0.95);
+      graphics.lineBetween(x - dy * 10, y + dx * 10, x + dy * 10, y - dx * 10);
+      for (const sign of [-1, 1]) {
+        const endX = x + sign * dy * 10, endY = y - sign * dx * 10;
+        graphics.lineBetween(endX, endY, endX - dx * 5, endY - dy * 5);
+      }
+      // Keep the diamond distinct from the bracket when both limits coincide.
+      if (noEscapeRange !== null) {
+        const cx = radarPosition.x + dx * noEscapeRange;
+        const cy = radarPosition.y + dy * noEscapeRange;
+        graphics.lineStyle(2, 0x92ff75, 1);
+        graphics.fillStyle(insideNoEscape ? 0x92ff75 : 0x07150e, 1);
+        graphics.beginPath();
+        graphics.moveTo(cx + dx * 6, cy + dy * 6);
+        graphics.lineTo(cx - dy * 5, cy + dx * 5);
+        graphics.lineTo(cx - dx * 6, cy - dy * 6);
+        graphics.lineTo(cx + dy * 5, cy - dx * 5);
+        graphics.closePath();
+        graphics.fillPath();
+        graphics.strokePath();
+      }
+    }
     this.renderRadarScanInterface(frame);
   }
 

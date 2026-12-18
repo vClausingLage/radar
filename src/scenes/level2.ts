@@ -3,12 +3,12 @@ import CampaignLevel, { PAD_POSITION } from "./campaignLevel";
 import { PlayerShip, Target } from "../entities/ship";
 import { TowLine } from "../entities/towLine";
 import { RadioLineKey } from "../audio/radioNet";
-import { gasCloudSettings } from "../radar/data/radarGameSettings";
+import { PHYSICS_FPS, gasCloudSettings } from "../radar/data/radarGameSettings";
 import { playerShipSettings } from "../settings";
 
 // Where the crippled survey ship is found: this far up the gas spine, and
 // this far out of the band on the friendly side, drifting back towards it.
-// The drift is slow, but it is the clock: the player has to cold-start, cross
+// The drift is slow, but it is the clock: once airborne, the player has to cross
 // to her and pass a line before she slides back into the gas.
 //
 // Low on the spine on purpose: from the upper half she lay inside the reach of
@@ -16,13 +16,13 @@ import { playerShipSettings } from "../settings";
 // briefed task of reaching her was itself the way to fail it. Down here she is
 // ~1000 px clear of the nearest station the pickets may take.
 const LANTERN_ALONG_PX = 1200;
-const LANTERN_OFFSET_PX = gasCloudSettings.RADIUS + 360;
-const LANTERN_DRIFT_SPEED = 0.018;
+const LANTERN_OFFSET_PX = gasCloudSettings.RADIUS + 480;
+const LANTERN_DRIFT_SPEED = 0.016;
 
 // Passing the tow line: hold alongside, inside this range and no faster than
 // a third of full ahead, for this long. Drifting out of position loses the
 // line and it has to be passed again.
-const HOOKUP_RANGE_PX = 130;
+const HOOKUP_RANGE_PX = 150;
 const HOOKUP_MAX_SPEED = playerShipSettings.SPEED / 3 + 0.005;
 const HOOKUP_MS = 5000;
 
@@ -37,7 +37,7 @@ const LANTERN_TOUCHDOWN = { x: PAD_POSITION.x - 120, y: PAD_POSITION.y - 10 };
 // out of the southern stretch of the band, well clear of the picket line
 // (which is kept off that stretch so none of them has it in its cone).
 //
-// It is further down the band than the tow and stirs RAIDER_DELAY_MS after the
+// It is further down the band than the tow and moves after the
 // line is fast: it spawned at the hook-up, ~510 px from the hulk and already
 // inside its own ring when it left the gas, which left the player 20-30 s to
 // find it, lock it and shoot with a hulk on the line that cannot defend itself.
@@ -45,7 +45,7 @@ const LANTERN_TOUCHDOWN = { x: PAD_POSITION.x - 120, y: PAD_POSITION.y - 10 };
 // meet it with a shot instead of an answer.
 const RAIDER_ALONG_PX = 525;
 const RAIDER_DEPTH_PX = 40;
-const RAIDER_DELAY_MS = 25000;
+const RAIDER_DELAY_MS = { rookie: 45000, regular: 30000, veteran: 20000 };
 // Wide enough to clear the Lantern too (her station is LANTERN_ALONG_PX up the
 // spine): a picket's reach runs ~900 px past its depth, and the first rig of
 // this level failed 3 runs in 8 with her merely being fetched.
@@ -99,6 +99,9 @@ export default class Level2 extends CampaignLevel {
         this.raiderDueAt = undefined;
         this.raiderSeen = false;
 
+        // Between the southern ingress and the tow. The direct haul
+        // stays east of the rock even on a late pickup.
+        this.placeCover({ x: 930, y: 2650 }, 70);
         this.spawnPickets(2, { along: RAIDER_ALONG_PX, halfWidth: PICKET_KEEP_CLEAR_PX });
 
         const start = this.spinePoint(LANTERN_ALONG_PX, -LANTERN_OFFSET_PX);
@@ -111,21 +114,36 @@ export default class Level2 extends CampaignLevel {
             type: 'cargo',
             side: 'friendly',
         }), 'LANTERN 5');
-        // A dead ship: no brain, no emitter, no plumes. What way she has on,
-        // she keeps — nothing in space takes it off her.
+        // Hold the disabled ship still during startup. The drift and gas
+        // movement begin together when the player leaves the pad.
         lantern.controller?.destroy();
         lantern.controller = undefined;
         lantern.radar.enterEmcon();
         lantern.shutDownEngines();
+        lantern.setCurrentSpeed(0);
         this.lantern = lantern;
+    }
+
+    // Predict the crossing from current clearance, allowing for the
+    // receding band stopping at its drift limit.
+    private driftClock(): string {
+        if (this.airborneAt === undefined || !this.lantern) return '';
+        const clearance = -this.depthBehindSpine(this.lantern) - gasCloudSettings.RADIUS;
+        const drift = this.gasClouds[0].driftOffset();
+        const travel = Math.max(0, GAS_DRIFT_LIMIT_PX - Math.hypot(drift.x, drift.y));
+        const speed = LANTERN_DRIFT_SPEED * PHYSICS_FPS;
+        const seconds = Math.max(0, Math.ceil(Math.min(
+            clearance / (speed - GAS_DRIFT_PX_PER_S), (clearance + travel) / speed,
+        )));
+        return `   GAS IN ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
     }
 
     protected missionStatus(): string {
         switch (this.phase) {
             case 'search':
-                return 'TASKING — FIND AND VID THE DRIFTER BEFORE SHE REACHES THE GAS';
+                return 'TASKING — FIND AND VID LANTERN 5' + this.driftClock();
             case 'alongside':
-                return `TASKING — HOLD ALONGSIDE AT 1/3 OR SLOWER — TOW LINE ${Math.round((this.hookupMs / HOOKUP_MS) * 100)}%`;
+                return `TASKING — HOLD ALONGSIDE AT 1/3 OR SLOWER — TOW LINE ${Math.round((this.hookupMs / HOOKUP_MS) * 100)}%${this.driftClock()}`;
             case 'tow':
             case 'home':
                 return 'TASKING — TOW LANTERN 5 TO THE PAD';
@@ -137,6 +155,7 @@ export default class Level2 extends CampaignLevel {
     }
 
     protected onAirborne(): void {
+        this.lantern?.setCurrentSpeed(LANTERN_DRIFT_SPEED);
         this.radio?.say('l2-airborne', 'l2-tasking', 'l2-gas');
         this.recedeGas(GAS_DRIFT_PX_PER_S, GAS_DRIFT_LIMIT_PX);
     }
@@ -204,7 +223,7 @@ export default class Level2 extends CampaignLevel {
         this.radio?.say('l2-hooked');
 
         // Whoever did this has been waiting for someone to come for her.
-        this.raiderDueAt = this.time.now + RAIDER_DELAY_MS;
+        this.raiderDueAt = this.time.now + RAIDER_DELAY_MS[this.difficulty];
     }
 
     // The raider pops up on Disco's scope as it leaves the gas: declared on

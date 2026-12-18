@@ -5,16 +5,7 @@ import type { Vector2 } from '../types';
 import { MissileRadar } from '../radar/systems/modules/missileRadar';
 import { IrSeeker } from '../radar/systems/modules/irSeeker';
 import { Exhaust, EXHAUST_NOZZLES, MISSILE_EXHAUST } from './exhaust';
-
-// Single source of truth for missile flight envelopes. `speed` is per physics
-// step (px), `burnTime` is in seconds, `turnSpeed` is the steering rate. The
-// missile classes initialise their fields from here, and the radar derives the
-// max-range indicator from it — so there is only one place to retune.
-export const MISSILE_FLIGHT = {
-    'VIM-177': { speed: missileSettings['VIM-177'].SPEED, burnTime: missileSettings['VIM-177'].BURN_TIME, turnSpeed: missileSettings['VIM-177'].TURN_SPEED },
-    'VIM-220': { speed: missileSettings['VIM-220'].SPEED, burnTime: missileSettings['VIM-220'].BURN_TIME, turnSpeed: missileSettings['VIM-220'].TURN_SPEED },
-    'VIM-90': { speed: missileSettings['VIM-90'].SPEED, burnTime: missileSettings['VIM-90'].BURN_TIME, turnSpeed: missileSettings['VIM-90'].TURN_SPEED },
-} as const;
+import { MISSILE_FLIGHT, MissileMotor } from '../radar/data/missileMotor';
 
 export interface BaseMissile {
     direction: {
@@ -25,7 +16,8 @@ export interface BaseMissile {
     owner?: Ship; // Reference to the ship that fired this missile
     missileType: string;
     missileGuidance: string;
-    missileBurnTime: number;
+    motor: MissileMotor;
+    lifetime: number;
     missileSpeed: number;
     missileAge: number;
     missileTurnSpeed: number;
@@ -34,14 +26,46 @@ export interface BaseMissile {
 
 export type Missile = SARHMissile | ActiveRadarMissile | InfraredMissile;
 
+// Keep the shared texture key used by collision detection and the original
+// frame dimensions used by Matter. Only the nose paint varies by model.
+export function createMissileFrames(textures: Phaser.Textures.TextureManager): void {
+    if (textures.exists('missile')) return;
+    const source = textures.get('missileSource').getSourceImage() as HTMLImageElement;
+    const { width, height } = source;
+    const models = ['VIM-220', 'VIM-177', 'VIM-90'] as const;
+    const sheet = textures.createCanvas('missile', width * models.length, height);
+    if (!sheet) return;
+    const ctx = sheet.getContext();
+    ctx.drawImage(source, 0, 0);
+    // The painted flame occupies the five columns between the tail fins.
+    ctx.clearRect(0, 3, 5, 8);
+    models.forEach((model, index) => {
+        const pixels = ctx.getImageData(0, 0, width, height);
+        const { data } = pixels;
+        for (let y = 0; y < height; y++) {
+            for (let x = 24; x < width; x++) {
+                const i = (y * width + x) * 4;
+                const [r, g, b] = data.subarray(i, i + 3);
+                if (r <= Math.max(g, b) + 10) continue;
+                if (model === 'VIM-177') data.set([b, g + (r - g) * 0.4, r], i);
+                if (model === 'VIM-90') data.set([g, r, b], i);
+            }
+        }
+        ctx.putImageData(pixels, index * width, 0);
+        sheet.add(model, 0, index * width, 0, width, height);
+    });
+    sheet.refresh();
+}
+
 export class SARHMissile extends Phaser.Physics.Matter.Sprite implements BaseMissile {
     direction: { x: number; y: number; };
     targetId?: number;
     owner?: Ship;
     missileType = 'VIM-177' as const;
     missileGuidance = 'semi-active' as const;
-    missileBurnTime = MISSILE_FLIGHT['VIM-177'].burnTime;
-    missileSpeed = MISSILE_FLIGHT['VIM-177'].speed;
+    motor = new MissileMotor(MISSILE_FLIGHT[this.missileType].burnTime);
+    lifetime = MISSILE_FLIGHT[this.missileType].lifetime;
+    get missileSpeed(): number { return MISSILE_FLIGHT[this.missileType].speed * this.motor.speed; }
     missileTurnSpeed = MISSILE_FLIGHT['VIM-177'].turnSpeed;
     missileAge: number = 0;
     missileWarhead: 'high-explosive' | 'fragmentation' = 'high-explosive';
@@ -52,21 +76,21 @@ export class SARHMissile extends Phaser.Physics.Matter.Sprite implements BaseMis
         this.direction = { x: dirX / mag, y: dirY / mag };
         // set rotation
         this.setAngle(Phaser.Math.RadToDeg(Math.atan2(this.direction.y, this.direction.x)));
-        // set velocity via Arcade physics
-        this.setVelocity(this.direction.x * this.missileSpeed, this.direction.y * this.missileSpeed);
     }
     
     constructor(scene: Phaser.Scene, params: { x: number; y: number; dirX: number; dirY: number }) {
-        super(scene.matter.world, params.x, params.y, 'missile');
+        super(scene.matter.world, params.x, params.y, 'missile', 'VIM-177');
         this.direction = { x: params.dirX, y: params.dirY };
         scene.add.existing(this);
         this.setFrictionAir(0); // Remove air friction for space physics
         this.updateHeading(params.dirX, params.dirY);
+        this.setVelocity(this.direction.x * this.missileSpeed, this.direction.y * this.missileSpeed);
         this.exhaust = new Exhaust(scene, this, EXHAUST_NOZZLES.missile, MISSILE_EXHAUST);
     }
 
     preUpdate(time: number, delta: number): void {
         super.preUpdate(time, delta);
+        this.exhaust.setNozzleRunning(0, this.motor.firing);
         this.exhaust.update();
     }
 
@@ -94,8 +118,9 @@ export class ActiveRadarMissile extends Phaser.Physics.Matter.Sprite implements 
     linkRebound = false;
     missileType = 'VIM-220' as const;
     missileGuidance = 'active' as const;
-    missileBurnTime = MISSILE_FLIGHT['VIM-220'].burnTime;
-    missileSpeed = MISSILE_FLIGHT['VIM-220'].speed;
+    motor = new MissileMotor(MISSILE_FLIGHT[this.missileType].burnTime);
+    lifetime = MISSILE_FLIGHT[this.missileType].lifetime;
+    get missileSpeed(): number { return MISSILE_FLIGHT[this.missileType].speed * this.motor.speed; }
     missileTurnSpeed = MISSILE_FLIGHT['VIM-220'].turnSpeed;
     missileAge: number = 0;
     missileWarhead: 'high-explosive' | 'fragmentation' = 'fragmentation';
@@ -117,20 +142,21 @@ export class ActiveRadarMissile extends Phaser.Physics.Matter.Sprite implements 
         const mag = Math.sqrt(dirX * dirX + dirY * dirY) || 1;
         this.direction = { x: dirX / mag, y: dirY / mag };
         this.setAngle(Phaser.Math.RadToDeg(Math.atan2(this.direction.y, this.direction.x)));
-        this.setVelocity(this.direction.x * this.missileSpeed, this.direction.y * this.missileSpeed);
     }
     
     constructor(scene: Phaser.Scene, params: { x: number; y: number; dirX: number; dirY: number }) {
-        super(scene.matter.world, params.x, params.y, 'missile');
+        super(scene.matter.world, params.x, params.y, 'missile', 'VIM-220');
         this.direction = { x: params.dirX, y: params.dirY };
         scene.add.existing(this);
         this.setFrictionAir(0); // Remove air friction for space physics
         this.updateHeading(params.dirX, params.dirY);
+        this.setVelocity(this.direction.x * this.missileSpeed, this.direction.y * this.missileSpeed);
         this.exhaust = new Exhaust(scene, this, EXHAUST_NOZZLES.missile, MISSILE_EXHAUST);
     }
 
     preUpdate(time: number, delta: number): void {
         super.preUpdate(time, delta);
+        this.exhaust.setNozzleRunning(0, this.motor.firing);
         this.exhaust.update();
     }
 
@@ -150,8 +176,9 @@ export class InfraredMissile extends Phaser.Physics.Matter.Sprite implements Bas
     owner?: Ship;
     missileType = 'VIM-90' as const;
     missileGuidance = 'infrared' as const;
-    missileBurnTime = MISSILE_FLIGHT['VIM-90'].burnTime;
-    missileSpeed = MISSILE_FLIGHT['VIM-90'].speed;
+    motor = new MissileMotor(MISSILE_FLIGHT[this.missileType].burnTime);
+    lifetime = MISSILE_FLIGHT[this.missileType].lifetime;
+    get missileSpeed(): number { return MISSILE_FLIGHT[this.missileType].speed * this.motor.speed; }
     // Turn-rate limit (deg/s) on what proportional navigation commands.
     missileTurnSpeed = MISSILE_FLIGHT['VIM-90'].turnSpeed;
     missileAge: number = 0;
@@ -167,20 +194,21 @@ export class InfraredMissile extends Phaser.Physics.Matter.Sprite implements Bas
         const mag = Math.sqrt(dirX * dirX + dirY * dirY) || 1;
         this.direction = { x: dirX / mag, y: dirY / mag };
         this.setAngle(Phaser.Math.RadToDeg(Math.atan2(this.direction.y, this.direction.x)));
-        this.setVelocity(this.direction.x * this.missileSpeed, this.direction.y * this.missileSpeed);
     }
 
     constructor(scene: Phaser.Scene, params: { x: number; y: number; dirX: number; dirY: number }) {
-        super(scene.matter.world, params.x, params.y, 'missile');
+        super(scene.matter.world, params.x, params.y, 'missile', 'VIM-90');
         this.direction = { x: params.dirX, y: params.dirY };
         scene.add.existing(this);
         this.setFrictionAir(0); // Remove air friction for space physics
         this.updateHeading(params.dirX, params.dirY);
+        this.setVelocity(this.direction.x * this.missileSpeed, this.direction.y * this.missileSpeed);
         this.exhaust = new Exhaust(scene, this, EXHAUST_NOZZLES.missile, MISSILE_EXHAUST);
     }
 
     preUpdate(time: number, delta: number): void {
         super.preUpdate(time, delta);
+        this.exhaust.setNozzleRunning(0, this.motor.firing);
         this.exhaust.update();
     }
 

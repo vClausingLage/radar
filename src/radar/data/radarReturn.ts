@@ -8,6 +8,8 @@ export type BeamHit = {
   point: Phaser.Math.Vector2;
   // Hull cross-section relative to the reference hull (see data/signalPath.ts).
   crossSection: number;
+  // Search pulses can have different off-axis gain within one sweep.
+  pulseGain?: number;
   // ONE-WAY transmission through gas (and chaff) on this path; 1 in clear space.
   // returnSignal squares it for the trip out and back — never hand it a figure
   // that already has.

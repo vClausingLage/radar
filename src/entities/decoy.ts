@@ -1,42 +1,50 @@
 import Phaser from 'phaser';
-import { decoySettings } from '../radar/data/radarGameSettings';
+import { decoySettings, PHYSICS_FPS } from '../radar/data/radarGameSettings';
 
-// A deployed chaff cloud. Represented visually as a sprite and geometrically as
-// a circle: a radar beam (raycast line) crossing it lights the range cells it
-// fills, each echoing one cell's worth of dipoles, and carries on, dimmed, to
-// whatever is behind (Radar.reflectorsAlong, signalPath.chaffCellCrossSection).
-// A missile seeker's line of sight through it is masked (MissileRadar.
-// isMaskedByDecoy). It drifts nowhere — it lingers in place and fades over its
-// lifetime, so its echo sits at zero Doppler and the dispensing ship flies out
-// of it.
+export const CHAFF_DEPLOYED = 'chaff-deployed';
+
+// The same moving volume feeds the renderer, ship radars and seekers.
+export class ChaffCloud extends Phaser.Geom.Circle {
+  density = 1;
+}
+
 export class Decoy {
   private readonly visual: Phaser.GameObjects.Image;
   private readonly createdAt: number;
-  private readonly radius: number;
+  private readonly cloud = new ChaffCloud();
+  private readonly vx: number;
+  private readonly vy: number;
 
-  constructor(scene: Phaser.Scene, x: number, y: number) {
-    this.radius = decoySettings.RADIUS;
+  constructor(scene: Phaser.Scene, private readonly x: number, private readonly y: number,
+              velocity: { x: number; y: number }) {
     this.createdAt = scene.time.now;
-    this.visual = scene.add.image(x, y, 'chaff').setAlpha(0.75);
-    this.visual.setDisplaySize(this.radius * 2, this.radius * 2);
+    const drift = decoySettings.DRIFT_FRACTION * PHYSICS_FPS / 1000;
+    this.vx = velocity.x * drift;
+    this.vy = velocity.y * drift;
+    this.visual = scene.add.image(x, y, 'chaff');
+    this.update(this.createdAt);
   }
 
-  // Geometry used for beam-intersection tests.
-  getCircle(): Phaser.Geom.Circle {
-    return new Phaser.Geom.Circle(this.visual.x, this.visual.y, this.radius);
-  }
+  getCircle(): ChaffCloud { return this.cloud; }
 
   isExpired(now: number): boolean {
     return now - this.createdAt >= decoySettings.LIFETIME_MS;
   }
 
-  // Fade the cloud out across its lifetime.
   update(now: number): void {
-    const t = (now - this.createdAt) / decoySettings.LIFETIME_MS;
-    this.visual.setAlpha(Math.max(0, 0.75 * (1 - t)));
+    const age = Math.max(0, now - this.createdAt);
+    const { RADIUS, BLOOM_MS, DENSE_MS, LIFETIME_MS, FINAL_RADIUS_FACTOR } = decoySettings;
+    const bloom = Math.min(1, age / BLOOM_MS);
+    const dispersion = Phaser.Math.Clamp((age - DENSE_MS) / (LIFETIME_MS - DENSE_MS), 0, 1);
+    const radius = RADIUS * (0.5 + 0.5 * bloom + (FINAL_RADIUS_FACTOR - 1) * dispersion);
+    this.cloud.setTo(this.x + this.vx * age, this.y + this.vy * age, radius);
+    this.cloud.density = 1 - dispersion;
+    this.visual.setPosition(this.cloud.x, this.cloud.y)
+      .setDisplaySize(radius * 2, radius * 2).setAlpha(0.75 * this.cloud.density);
   }
 
   destroy(): void {
+    this.cloud.density = 0;
     this.visual.destroy();
   }
 }

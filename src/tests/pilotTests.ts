@@ -1,3 +1,7 @@
+import { MissileDefense } from '../controller/missileDefense';
+import { MissileGuidance } from '../radar/systems/modules/missileGuidance';
+import { RwrReceiver } from '../radar/systems/modules/rwr';
+import { ActiveRadarMissile } from '../entities/missiles';
 import type { JammingContest } from '../radar/systems/modules/jammer';
 import Phaser from 'phaser';
 import { GameTest, TestContext } from './testHarness';
@@ -7,7 +11,7 @@ import type { Archetype, Difficulty } from '../controller/pilot';
 import { archetypeForRoll, archetypeSettings, difficultySettings, targetShipSettings } from '../settings';
 import { missileSettings } from '../entities/entitySettings';
 import { CoverScout } from '../controller/coverScout';
-import { ANTENNA_SLEW_RATE_DEG_PER_SEC } from '../radar/data/radarGameSettings';
+import { ANTENNA_SLEW_RATE_DEG_PER_SEC, SIM_STEP_MS } from '../radar/data/radarGameSettings';
 
 // In-game tests for the pilots: that an AI ship's doctrine is an archetype with
 // timings of its own rather than constants every ship shares, and that each
@@ -36,7 +40,7 @@ const DUEL_RANGE_PX = 330;       // inside both weapons' nominal reach, even a r
 // through the jamming (J/S falls with the square of range, the echo with the
 // fourth power); out at 550 px a nose-on hull's lock starves on its own.
 const LOCK_RANGE_PX = 450;
-const OUT_OF_REACH_PX = 540;     // inside the ring (a track forms reliably), outside both weapons' reach
+const OUT_OF_REACH_PX = 600;     // inside the ring but beyond both pilots' commit ranges
 
 type Duel = {
     archetype: Archetype;
@@ -340,7 +344,7 @@ const jammerDiscretion: GameTest = {
 // (a static drone has no course to lead), a VIM-220 shooter lags to one side.
 const approachByWeapon: GameTest = {
     name: 'Pilots: the approach differs by the weapon loaded, and both weapons still fire',
-    description: 'Two shooters 540 px from a static drone (outside reach, inside the ring) while investigating: the '
+    description: 'Two shooters 600 px from a static drone (outside reach, inside the ring) while investigating: the '
         + 'VIM-177 points within 4 degrees of the line of sight, the VIM-220 holds a lag of about 12 degrees. '
         + 'At 330 px both take their shot.',
     async run(ctx) {
@@ -742,8 +746,8 @@ function flyer(
 
 // (h) C.3, the other half: does the cloud do anything? A VIM-220 is shot at an
 // emplacement that lays chaff against the seeker it hears, and at one with no
-// brain (the control). The seeker's range gate follows the louder echo, and a
-// cloud is louder than the hull until the missile burns through it.
+// brain (the control). Give each trial its own clear lane and one launch
+// at the same range. The defending pilot still reacts to the actual seeker.
 const chaffAgainstSeeker: GameTest = {
     name: 'Pilots: chaff laid against an incoming 220 seeker costs it lock time',
     description: 'Three VIM-220 shots at a pilot that answers the seeker with chaff and three at a bare hull, one pair at a '
@@ -752,56 +756,53 @@ const chaffAgainstSeeker: GameTest = {
         + 'a hull that stands still is hit on the coasted estimate.',
     async run(ctx) {
         ctx.player.radar.enterEmcon();
-        const trial = async (chaff: boolean): Promise<{ held: number; live: number; clouds: number; hit: boolean }> => {
-            const pair = armedShooter(ctx, 0, { archetype: 'hunter', weapon: 'VIM-220', rangePx: 400 });
-            pair.victim.setAngle(0);
-            if (chaff) newBrain(ctx, pair.victim, { archetype: 'gambler', difficulty: 'veteran', activity: 'inactive' });
-            const clouds = pair.victim.getRemainingDecoys();
-            const rounds = (pair.shooter.radar as unknown as {
-                fireControl: { activeMissiles: { active: boolean; missileRadar?: { isActive(): boolean; getLockedTargetId(): number | null } }[] };
-            }).fireControl;
+        const trial = async (chaff: boolean, lane: number): Promise<{ held: number; live: number; clouds: number; hit: boolean }> => {
+            const x = LANES_X[lane];
+            const y = LANES_Y[lane];
+            const shooter = propAt(ctx, x, y, 0);
+            const victim = propAt(ctx, x + 400, y, 0);
+            if (chaff) newBrain(ctx, victim, { archetype: 'gambler', difficulty: 'veteran', activity: 'inactive' });
+            const clouds = victim.getRemainingDecoys();
+            const radar = shooter.radar;
+            radar.setLoadout({ 'VIM-177': { load: 0, active: false }, 'VIM-220': { load: 1, active: true } });
+            radar.enterTws();
+            radar.selectWeapon('VIM-220');
+            radar.setTracks([{ id: 1, pos: { x: victim.x, y }, dist: 400, dir: 0, speed: 0,
+                age: 5, lastUpdate: 0, confidence: 1, history: [] }]);
+            ctx.check('VIM-220 fired', radar.shoot());
+            radar.enterEmcon();
+            const missile = ctx.scene.children.list.find((obj): obj is ActiveRadarMissile =>
+                obj instanceof ActiveRadarMissile && obj.owner === shooter);
             const out = { held: 0, live: 0, clouds: 0, hit: false };
-            let shotAt: number | null = null;
-            for (let i = 0; i < FRAMES_PER_SWEEP * 50; i++) {
+            for (let i = 0; missile?.active && i < FRAMES_PER_SWEEP * 50; i++) {
                 await ctx.frames(1);
-                if (!pair.victim.active) { out.hit = true; break; }
-                out.clouds = clouds - pair.victim.getRemainingDecoys();
-                const now = ctx.scene.time.now;
-                if (shotAt === null && pair.shooter.radar.getWeaponLoad('VIM-220') < 2) shotAt = now;
-                if (shotAt !== null && now - shotAt > 20000) break;
-                const seeker = rounds.activeMissiles.find(m => m.active && m.missileRadar?.isActive())?.missileRadar;
-                if (!seeker) continue;
+                if (!victim.active) { out.hit = true; break; }
+                out.clouds = clouds - victim.getRemainingDecoys();
+                const seeker = missile.missileRadar;
+                if (!missile.active || !seeker.isActive()) continue;
                 out.live++;
                 // The seeker names a target only on a frame whose echo it heard;
                 // a coasted frame keeps the id, so the miss counter is asked.
                 const missed = (seeker as unknown as { missedLockFrames: number }).missedLockFrames;
-                if (seeker.getLockedTargetId() === pair.victim.id && missed === 0) out.held++;
+                if (seeker.getLockedTargetId() === victim.id && missed === 0) out.held++;
             }
-            // Retire the pair (and its missile's launcher) so the next trial has the lane to itself.
-            pair.controller.destroy();
-            const list = (ctx.scene as unknown as { targets: Target[] }).targets;
-            for (const ship of [pair.shooter, pair.victim]) {
-                const at = list.indexOf(ship);
-                if (at >= 0) list.splice(at, 1);
-                if (ship.active) ship.destroy();
-            }
+            victim.controller?.destroy();
+            if (victim.active) victim.destroy();
+            shooter.destroy();
             return out;
         };
         const chaffed: Awaited<ReturnType<typeof trial>>[] = [];
         const bare: Awaited<ReturnType<typeof trial>>[] = [];
         for (let i = 0; i < 3; i++) {
-            chaffed.push(await trial(true));
-            bare.push(await trial(false));
+            chaffed.push(await trial(true, 2 * i));
+            bare.push(await trial(false, 2 * i + 1));
         }
-        // A shooter whose search never matured the track takes no shot: that trial
-        // says nothing about chaff and is left out.
-        const flew = (xs: Awaited<ReturnType<typeof trial>>[]): typeof xs => xs.filter(x => x.live > 30);
         const share = (xs: { held: number; live: number }[]): number =>
             xs.reduce((n, x) => n + x.held, 0) / Math.max(1, xs.reduce((n, x) => n + x.live, 0));
         const hits = (xs: { hit: boolean }[]): number => xs.filter(x => x.hit).length;
-        ctx.check('seekers went live on both sides', flew(chaffed).length >= 2 && flew(bare).length >= 2,
+        ctx.check('seekers went live on both sides', [...chaffed, ...bare].every(x => x.live > 30),
             [...chaffed, ...bare].map(x => x.live).join('/'));
-        ctx.check('the pilots laid chaff', flew(chaffed).every(x => x.clouds > 0), chaffed.map(x => x.clouds).join('/'));
+        ctx.check('the pilots laid chaff', chaffed.every(x => x.clouds > 0), chaffed.map(x => x.clouds).join('/'));
         ctx.check('the chaffed hull is held clearly less', share(chaffed) < share(bare) - 0.15,
             `${(share(chaffed) * 100).toFixed(0)}% against ${(share(bare) * 100).toFixed(0)}%; hits ${hits(chaffed)} vs ${hits(bare)} of 3`);
     },
@@ -854,13 +855,13 @@ const feintCannotOutrunServo: GameTest = {
 // it points straight at it (approachByWeapon).
 const leadsAMovingTarget: GameTest = {
     name: 'Pilots: a VIM-177 shooter leads a crossing contact',
-    description: 'A drone crosses at cruise speed 540 px ahead of a VIM-177 shooter: the nose settles several degrees '
+    description: 'A drone crosses at cruise speed 600 px ahead of a VIM-177 shooter: the nose settles several degrees '
         + 'off the line of sight, on the side the drone is going. (A static drone, the control, is in the approach-by-weapon test.)',
     async run(ctx) {
         ctx.player.radar.enterEmcon();
         const moving = armedShooter(ctx, 0, { archetype: 'hunter', weapon: 'VIM-177', rangePx: OUT_OF_REACH_PX });
         // Cruise speed southward, held every frame (the hull has no brain to fly it).
-        const crossing = (): void => { moving.victim.setVelocity(0, 0.1); };
+        const crossing = (): void => { if (moving.victim.active) moving.victim.setVelocity(0, 0.1); };
         ctx.scene.events.on(Phaser.Scenes.Events.UPDATE, crossing);
         // The tracker claims no course until the motion shows through the glint (a
         // hull at cruise moves 6 px a sweep); then the nose settles on the lead.
@@ -946,6 +947,149 @@ const beamsInClutter: GameTest = {
         ctx.check('in clear air the pilot is not beamed across the threat', clear > 45, `${clear.toFixed(0)} deg off the beam`);
         ctx.check('in clutter the grinder flies the beam', clutter < 30, `${clutter.toFixed(0)} deg off the beam`);
         ctx.check('the hunter does not (defensive archetypes only)', hunter > 45, `${hunter.toFixed(0)} deg off the beam`);
+    },
+};
+
+const defensiveWarnings: GameTest = {
+    name: 'Pilots: fresh missile locks drive the late break',
+    description: 'Search and ordinary locks do not start a weave. A new locked seeker gets a new clock.',
+    async run(ctx) {
+        const receiver = new RwrReceiver();
+        const plan = new MissileDefense();
+        const observe = (now: number) => plan.observe(receiver.getRwrSignals(), now);
+        receiver.receive('ship', 90, true, 0);
+        receiver.receive('missile-a', 0, false, 0, false, 'vim220-seeker');
+        ctx.check('no break from a searching seeker or platform lock', observe(0) === null);
+        receiver.receive('ship', 90, true, 100, false, 'vim177-illuminator');
+        ctx.check('illumination is a missile cue', observe(100)?.missile === '7');
+        receiver.receive('missile-a', 0, true, 200, false, 'vim220-seeker');
+        ctx.check('active seeker takes priority', observe(200)?.key === 'missile-a');
+        ctx.check('rookie keeps ordinary evade', plan.heading(200, 180, 1, 'rookie') === null);
+        const first = plan.heading(200, 180, 1, 'regular')!;
+        for (let now = 400; now <= 5200; now += 200) {
+            receiver.receive('missile-a', 0, true, now, false, 'vim220-seeker');
+            observe(now);
+        }
+        ctx.check('regular holds first leg before the break', plan.heading(5200, first, 1, 'regular') === first);
+        receiver.receive('missile-a', 0, false, 5300, false, 'vim220-seeker');
+        ctx.check('no steering on a brief search sweep', observe(5300) === null
+            && plan.heading(5300, first, 1, 'regular') === null);
+        receiver.receive('missile-a', 0, true, 5400, false, 'vim220-seeker');
+        observe(5400);
+        receiver.receive('missile-b', 90, true, 5600, false, 'vim220-seeker');
+        receiver.receive('missile-a', 0, true, 5600, false, 'vim220-seeker');
+        ctx.check('salvo keeps current threat', observe(5600)?.key === 'missile-a');
+        const late = plan.heading(5600, first, 1, 'regular')!;
+        ctx.check('late turn reverses across the tail', first > 180 && late < 120);
+        ctx.check('break stays committed across centre', plan.heading(5610, 170, 1, 'regular') === late);
+        receiver.receive('missile-b', 90, true, 6200, false, 'vim220-seeker');
+        ctx.check('fresh seeker replaces stale lock with its own clock', observe(6200)?.key === 'missile-b'
+            && Math.abs(plan.heading(6200, 270, 1, 'regular')! - 270) < 30);
+        ctx.check('retained RWR symbol cannot sustain the break', observe(6700) === null
+            && plan.heading(6700, 270, 1, 'regular') === null);
+    },
+};
+
+const lateSeekerBreak: GameTest = {
+    name: 'Pilots: a regular breaks late across a locked seeker bearing',
+    description: 'Both threats paint the ship. The missile bearing wins, then its clock triggers one hard reversal.',
+    async run(ctx) {
+        ctx.player.radar.enterEmcon();
+        const ship = ctx.scene.spawnAiShip({ x: 1200, y: 1200, direction: 180, speed: 0.1, side: 'friendly' });
+        const pilot = newBrain(ctx, ship, { archetype: 'grinder', difficulty: 'regular', activity: 'active' });
+        const platform = emit(ctx, ship, { key: 'platform', bearingDeg: 90, locked: true });
+        const lock = emit(ctx, ship, { key: 'missile-a', bearingDeg: 0, locked: true, signature: 'vim220-seeker' });
+        const offset = () => Phaser.Math.Angle.WrapDegrees(ship.angle - 180);
+        await ctx.frames(270);
+        const early = offset();
+        ctx.check('evades the missile on an outbound diagonal', pilot.getStateName() === 'EVADE'
+            && Math.abs(Math.abs(early) - 25) < 1, 'offset ' + early);
+        await ctx.frames(300);
+        const late = offset();
+        ctx.check('crosses to the opposite side', early * late < 0 && Math.abs(late) > 40, 'offset ' + late);
+        lock();
+        platform();
+        await ctx.frames(180);
+        ctx.check('leaves evade after the warnings expire', pilot.getStateName() !== 'EVADE');
+    },
+};
+
+const defensiveWeave: GameTest = {
+    name: 'Pilots: a veteran reverses and forces extra steering under illumination',
+    description: 'Replay the veteran and rookie flight paths through the same VIM-177 guidance with continuous support.',
+    async run(ctx) {
+        ctx.player.radar.enterEmcon();
+        const pilots = (['rookie', 'veteran'] as const).map((difficulty, i) => {
+            const ship = ctx.scene.spawnAiShip({ x: 1100, y: 800 + i * 700, direction: 180, speed: 0.1, side: 'friendly' });
+            const brain = newBrain(ctx, ship, { archetype: 'grinder', difficulty, activity: 'active' });
+            brain.setRoute([{ x: 400, y: ship.y }]);
+            const stop = emit(ctx, ship, { key: 'launcher', bearingDeg: 0, locked: true, signature: 'vim177-illuminator' });
+            return { ship, brain, stop, path: [] as number[] };
+        });
+        // The first lock starts the reaction timer. During that delay the
+        // pilots can still turn to investigate the emitter.
+        await ctx.waitUntil(() => pilots.every(p => p.brain.getStateName() === 'EVADE'), 120);
+        await ctx.frames(120);
+        const record = () => {
+            for (const p of pilots) p.path.push(Phaser.Math.Angle.WrapDegrees(p.ship.angle - 180));
+        };
+        ctx.scene.events.on(Phaser.Scenes.Events.UPDATE, record);
+        await ctx.frames(600);
+        ctx.scene.events.off(Phaser.Scenes.Events.UPDATE, record);
+        for (const p of pilots) p.stop();
+        const [rookie, veteran] = pilots.map(p => p.path);
+        ctx.check('both heard the lock', pilots.every(p => p.brain.getStateName() === 'EVADE'));
+        ctx.check('rookie runs straight away', rookie.every(a => Math.abs(a) < 1),
+            'peak offset ' + Math.max(...rookie.map(Math.abs)));
+        ctx.check('veteran crosses the outbound course repeatedly',
+            Math.min(...veteran) < -20 && Math.max(...veteran) > 20
+            && veteran.filter((a, i) => i > 0 && (a > 0) !== (veteran[i - 1] > 0)).length >= 3);
+        ctx.check('reversals obey normal turn limits', veteran.every((a, i) =>
+            i === 0 || Math.abs(a - veteran[i - 1]) <= targetShipSettings.TURN_RATE_CRUISER + 1e-6));
+
+        // Isolate steering from decoys and radar noise. Replay each measured
+        // heading from the same starting geometry, with a perfect track.
+        const cost = (path: number[]) => {
+            const m = ctx.scene.add.sarhMissile({ x: 900, y: 300, dirX: -1, dirY: 0 });
+            const guidance = new MissileGuidance();
+            m.targetId = 12;
+            const pos = { x: 500, y: 300 };
+            for (const offset of path) {
+                const dir = 180 + offset;
+                pos.x += 0.1 * Math.cos(Phaser.Math.DegToRad(dir));
+                pos.y += 0.1 * Math.sin(Phaser.Math.DegToRad(dir));
+                guidance.update([m], SIM_STEP_MS, {
+                    sttTrack: { id: 12, pos, dist: 400, dir, speed: 0.1,
+                        age: 5, lastUpdate: 0, confidence: 1, history: [] },
+                    tracks: [], remoteTracks: [], targets: [], irSources: [], decoyCircles: [],
+                    gasVolumes: [], terrain: [], datalink: null, now: ctx.scene.time.now,
+                });
+                m.setPosition(m.x + m.direction.x * m.missileSpeed, m.y + m.direction.y * m.missileSpeed);
+            }
+            const spent = m.motor.turnBurnSeconds;
+            m.destroy();
+            return spent;
+        };
+        const straight = cost(rookie), weave = cost(veteran);
+        ctx.check('more steering fuel spent against reversals', weave > straight + 0.1,
+            'straight ' + straight.toFixed(3) + ', weave ' + weave.toFixed(3));
+    },
+};
+
+const shotDiscipline: GameTest = {
+    name: 'Pilots: veterans reserve flight time against an immediate turn away',
+    description: 'At 450 px the regular has a VIM-220 intercept. The veteran waits for a closer shot.',
+    async run(ctx) {
+        ctx.player.radar.enterEmcon();
+        const trial = (lane: number, difficulty: Difficulty, rangePx: number) =>
+            armedShooter(ctx, lane, { archetype: 'hunter', weapon: 'VIM-220', difficulty, rangePx });
+        const regular = trial(0, 'regular', 450);
+        const careful = trial(1, 'veteran', 450);
+        const near = trial(2, 'veteran', 330);
+        await fight(ctx, [regular, careful, near], FRAMES_PER_SWEEP * 16);
+        ctx.check('regular takes the steady intercept', regular.shotAt !== null);
+        ctx.check('veteran waits at long range', careful.shotAt === null && careful.engagedAt !== null);
+        ctx.check('veteran fires inside the margin', near.shotAt !== null);
     },
 };
 
@@ -1160,7 +1304,7 @@ export const pilotTests: GameTest[] = [
     hidesBehindARock,
     hidesInTheGas,
     beamsInClutter,
-    remembersTheOpponent,
+    defensiveWarnings, lateSeekerBreak, defensiveWeave, shotDiscipline, remembersTheOpponent,
     modelListensToTheRwr,
     silentHunter,
     wingBreaksAway,

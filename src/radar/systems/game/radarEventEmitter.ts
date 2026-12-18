@@ -1,7 +1,7 @@
 import Phaser from "phaser";
 
 // Why a missile's flight ended without reaching anything.
-export type MissileLostReason = 'burnout';
+export type MissileLostReason = 'expired' | 'energy';
 
 // One line of the engineering console: which subsystem spoke, what it decided,
 // in the numbers it decided on.

@@ -147,6 +147,20 @@ Defending (EVADE and its neighbours)
 - Search versus lock: the controller keeps them apart (`threat()`: none / search / lock /
   missile). The Doppler notch protects against a search radar's sweep and not against a
   dwell on one target, so a lock is answered by the evade, a search is not.
+- Open space (controller/missileDefense.ts). After the normal reaction delay,
+  a fresh locked 22 takes priority over a 7 and interrupts a nose-on jam turn.
+  The wing's assigned break and a route to cover still take priority. Ordinary
+  locks, rookies, cargo and crippled ships keep the usual beam or cold response.
+- Against a 7 or 22, regular pilots aim 25 degrees off directly away. Veterans
+  reverse each time they reach that offset, forcing repeated course corrections.
+  They fly through the usual turn, terrain, formation and border constraints.
+- Only a 22 gives a seeker clock. After the nominal activation-to-impact time
+  less three seconds (about 5.3 s of lock), commit to one 75-degree offset.
+  Reverse through the outbound heading if already running away, or turn toward
+  the nearer beam if still facing the threat. A 7 gives the launcher's bearing
+  and no terminal timing. No pilot reads a missile position, fuel or target ID.
+  Search-only reports suspend the maneuver. A 350 ms gap or change of source
+  clears the plan. A salvo keeps the current seeker while fresh.
 
 Cover (B.1-B.3, controller/coverPilot.ts over coverScout.ts). Each controller has a
 CoverPilot (a CoverScout on the scene's terrainBodies()/gasVolumes()); the flight shares
@@ -158,7 +172,7 @@ below falls out as the old one.
 - Under a LOCK (B.1/B.2): EVADE flies the shadow heading (a rock between us and the RWR
   bearing, projected 600 px out), else the gas route; the nearest first. Reaching it
   (plan.inCover) puts the transmitter in EMCON and throttle to 0 (the hull holds station
-  behind the rock: a drifting hull flies on into it). With no plan the old beam/cold evade.
+  behind the rock: a drifting hull flies on into it). With no plan, use the open-space defense above.
   The notch is never used against a lock: it is a search-mode filter.
 - Searched, not locked (B.3): only DEFENSIVE archetypes (stalker, grinder), in PATROL,
   HUNT or INVESTIGATE, fly the beam heading when the scout says the hull stands in clutter

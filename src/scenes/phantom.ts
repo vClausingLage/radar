@@ -6,7 +6,7 @@ import Game from './game';
 const FALSE_ALARM_FACTOR = 25;
 
 // Free-play theatre 4 - PHANTOM. The receiver is noisy: ghost tracks form out
-// of thermal noise, and one friendly hauler wanders the field. A ghost has no
+// of thermal noise, and one friendly hauler crosses the approach. A ghost has no
 // range-rate and no history, a hull does; a friendly answers IFF. Shooting
 // either is counted - a ghost shot is a wasted round, a friendly kill is a
 // fratricide, and both go on the post-flight report.
@@ -18,8 +18,11 @@ export default class Phantom extends Game {
     protected buildScenario(): void {
         this.player?.radar.setFalseAlarmFactor(FALSE_ALARM_FACTOR);
         this.targets.push(
-            this.add.target({ x: 1300, y: 1500, direction: 180, speed: .06, type: 'cargo', side: 'friendly' }),
-            this.add.target({ x: 1100, y: 500, direction: 90, speed: .1, type: 'cruiser', ...this.escalate('gambler') }),
+            this.add.target({
+                x: this.layout.between(1720, 1780), y: 1590, direction: 180, speed: .06,
+                type: 'cargo', side: 'friendly', route: [{ x: 400, y: 1590 }],
+            }),
+            this.add.target({ x: 1370, y: 1220, direction: 79, speed: .1, type: 'cruiser', ...this.escalate('gambler') }),
         );
     }
 

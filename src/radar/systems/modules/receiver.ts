@@ -48,7 +48,7 @@ export class Receiver {
   // reflector right on top of the antenna arrives no louder than one at the
   // end of the ramp. Every measurement the receiver makes goes through here.
   private echoSignal(rangePx: number, ratedRange: number, hit: BeamHit, gain: number): number {
-    return returnSignal(stcRangePx(rangePx), ratedRange, hit.crossSection, hit.transmission, gain);
+    return returnSignal(stcRangePx(rangePx), ratedRange, hit.crossSection, hit.transmission, hit.pulseGain ?? gain);
   }
 
   // The energy each reflection brought back, one entry per hit, measured
@@ -419,7 +419,7 @@ export class Receiver {
       // than the hull it is imitating — a jammer does not paint ghosts
       // fainter than the ship it is hiding.
       const ghostRcs = jammerPower > 0
-        ? jammerPower * Math.pow(range / ratedRange, 4) / (hit.transmission * hit.transmission * gain * gain)
+        ? jammerPower * Math.pow(range / ratedRange, 4) / (hit.transmission ** 2 * (hit.pulseGain ?? gain) ** 2)
         : 0;
       return {
         ...hit,

@@ -19,7 +19,7 @@ const EXHAUST_TEXTURE_KEY = 'exhaustParticle';
 export const EXHAUST_NOZZLES: Record<string, { x: number; y: number }[]> = {
   ship: [{ x: 5, y: 5 }, { x: 5, y: 62 }],
   cargo: [{ x: 15, y: 17 }, { x: 15, y: 55 }],
-  missile: [{ x: 2, y: 7 }],
+  missile: [{ x: 5, y: 7 }],
   interceptor: [{ x: 3, y: 12 }, { x: 3, y: 20 }],
 };
 
@@ -44,9 +44,9 @@ export const SHIP_EXHAUST: ExhaustStyle = {
   spreadDeg: 18,
 };
 
-// White-hot plume for missiles.
+// Light blue plume for missiles.
 export const MISSILE_EXHAUST: ExhaustStyle = {
-  tint: 0xffffff,
+  tint: [0x93e2ff, 0x62caff, 0x469fff],
   scaleStart: 0.35,
   lifespan: 260,
   speed: 50,

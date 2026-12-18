@@ -577,7 +577,7 @@ the enemy's 1).
   an interrogation is not heard by anyone's RWR.
 
 ### `modules/missileGuidance.ts` — `MissileGuidance`
-The seeker/autopilot for missiles in flight. Ages missiles once per second and
+The seeker/autopilot for missiles in flight. Advances each missile on the simulation clock and
 steers each one per its type. A live VIM-220's seeker is also handed the launcher's
 PPLI picture of its flight each frame (see *Seeker PPLI* above). Guidance phases:
 
@@ -753,9 +753,66 @@ radar-warning text, and the RWR threat diamonds.
 |---------|----------|----------|-------|
 | **VIM-177** | Semi-Active Radar Homing (SARH) | STT lock | Needs continuous ship illumination; ship must keep the lock. |
 | **VIM-220** | Active Radar Homing (ARH) | TWS track | Ship guides it mid-course; its own radar takes over at terminal. Supports mid-course waypoints. |
+| **VIM-90** | Infrared | Seeker acquisition | Uses proportional navigation after boost. |
 
-Tunables live in `src/settings.ts` (`missileSettings`): speed, burn time, and
-for the VIM-220 the active-radar activation time, range and azimuth.
+Set top speed, turn rate, thrust budget and flight limit in
+`src/entities/entitySettings.ts`. Live guidance, the HUD and AI share
+`src/radar/data/missileMotor.ts`. The two-second boost starts at 60% speed.
+Coasting costs no fuel. After boost the motor recovers up to 12% of top
+speed per second. Turn load is the fraction of maximum turn rate raised
+to 1.3. At full load steering costs 0.75 fuel seconds per second in addition
+to thrust. Turn drag is proportional to current speed, with a coefficient of
+0.4 per second at full load. Both costs scale with load. A one-second
+full-rate turn from top speed leaves a powered round at about 77% speed.
+After depletion only the turn loss applies. Flight ends at the lifetime cap
+or 30% speed. See the [balance sweep](#missile-balance-sweep) below.
+
+`modules/launchEnvelope.ts` integrates the same motor in 125 ms steps.
+The HUD searches for the outer launch limits. AI checks only the actual
+shot at trigger time and rechecks at most four times per second. The
+source radar's sweep duration travels with datalink reports so a silent
+wing can interpret the source track's speed.
+
+### Missile balance sweep
+
+Run `pnpm balance:missiles` and `pnpm balance:missiles --validation` at
+the repository root. The [runner](../tools/missileBalance.js) uses the game
+motor and a separate 60 Hz trajectory loop. Each grid covers three weapons,
+eight ranges as fractions of straight travel, four initial target headings,
+four launch offsets and four scripted paths. The validation grid uses
+different ranges, diagonal target headings and opposite launch offsets.
+
+Targets fly at 6 px/s. They hold course, turn directly away, reverse between
+25° offsets, or turn away and make a late 75° break. The late turn starts
+three seconds before the nominal straight travel time. These scripted paths
+isolate the energy model from pilot reactions. Each run assumes perfect
+measurements and continuous support. It counts a pass within one pixel of
+the target centre as an intercept. Terrain, seeker acquisition, hull size,
+countermeasures and the proximity fuze are outside this comparison.
+
+| Scenario | Shots | Previous intercepts | Tuned intercepts |
+| --- | ---: | ---: | ---: |
+| Main grid | 1,536 | 976 | 953 |
+| Validation grid | 1,536 | 1,047 | 1,020 |
+| Main grid at 35%, 55% and 70% range | 576 | 576 | 576 |
+| Main grid at 30° launch offset | 384 | 236 | 215 |
+| Reversals across both grids | 768 | 458 | 439 |
+| Immediate escape across both grids | 768 | 452 | 440 |
+
+The last four rows are subsets of the first two. The previous motor used
+quadratic steering, a 0.5 steering surcharge, 28% fixed turn loss and 20%
+recovery. With reversals, 254 of 768 tuned shots emptied the tank, up from
+three. A dry round can still hit. Immediate escape and weaving yielded very
+similar intercept counts. The grids deliberately sample the edge of the
+envelope heavily, so these counts do not estimate campaign hit rates.
+
+The runner also checks the game's 125 ms steady-course estimate against
+the 60 Hz results. All 768 matched in this pass. Separately, a Phaser
+check fired both radar weapons at broadside cargo hulls at 300 and 480 px,
+at 0° and 15° offsets, stationary or weaving away. The tuned rounds hit
+all eight stationary targets and six of eight weaving targets. Both misses
+were VIM-177 shots at 480 px. This small sample exercises actual sensors
+and collisions. It does not establish a general survival probability.
 
 ---
 

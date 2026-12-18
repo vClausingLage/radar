@@ -34,7 +34,7 @@ export const RADAR_DEFAULT_RANGE_PX = 700;
 export const RADAR_DEFAULT_SWEEP_WIDTH_DEG = 60;
 
 // Physics steps per second (Matter default), used to convert the missiles'
-// per-step speed and per-second burn time into a max-range distance (px).
+// per-step speed and flight lifetime into a max-range distance (px).
 export const PHYSICS_FPS = 60;
 
 // ── simulation clock (Game.update) ──
@@ -375,12 +375,12 @@ export const MISSILE_SEEKER_MIN_SIGNAL = 1;
 // still drive the target off the seeker's beam.
 export const MISSILE_SEEKER_SLEW_RATE_DEG_PER_SEC = 240;
 
-// Age missiles once per real second regardless of frame rate.
-export const MISSILE_AGE_TICK_MS = 1000;
-
 // Missile age below this value is the boost phase: hold launch heading off the
 // rail before steering.
 export const MISSILE_BOOST_PHASE_MAX_AGE = 2;
+
+// Extra motor seconds per second at full turn, scaled by the motor's steering load.
+export const MISSILE_MAX_TURN_SURCHARGE = 0.75;
 
 // A waypoint counts as reached within this distance (px).
 export const VIM220_WAYPOINT_REACHED_DISTANCE_PX = 24;
@@ -488,7 +488,7 @@ export const IR_PN_NAVIGATION_CONSTANT = 4;
 export const RWR_CONTACT_TTL_MS = 2500;
 
 // Revisit interval (ms between main-beam paints) at or below which the RWR reads
-// an emitter as tracking us while it scans. A TWS leg is 45 frames (750 ms) and
+// an emitter as tracking us while it scans. A TWS leg is 45–48 ticks (750–800 ms) and
 // an RWS leg 60 (1000 ms); the line is drawn between them. A listener at the
 // edge of the sector hears one paint per two legs and is read as searched.
 export const RWR_TWS_REVISIT_MS = 870;
@@ -868,7 +868,7 @@ export const CLUTTER_SAMPLE_TTL_MS = 8000;
 // is genuinely hard to pull out rather than merely inconvenient.
 export const CLUTTER_TERRAIN_DENSITY = 1.5;
 
-// Clutter density a sample along a gas volume's spine deposits — volume
+// Clutter density inside the full gas capsule — volume
 // clutter, real but more diffuse than a hard surface's, so gas raises the
 // floor without making a contact inside it nearly as hopeless as one sitting
 // on a rock.
@@ -1043,7 +1043,11 @@ export const INTERCEPT_MIN_TRANSMISSION = 0.3;
 // ── Decoys ───────────────────────────────────────────────────────────────────
 export const decoySettings = {
     COUNT: 5,                 // how many the player carries
-    RADIUS: 50,               // px — size of the chaff cloud
+    RADIUS: 50,               // px at full bloom
+    BLOOM_MS: 500,
+    DENSE_MS: 2000,
+    DRIFT_FRACTION: 0.15,     // fraction of the dispensing hull's velocity
+    FINAL_RADIUS_FACTOR: 1.4,
     LIFETIME_MS: 8000,        // how long a cloud lingers before dissipating
     // A chaff cloud is a swarm of dipoles spread through a volume — volume
     // clutter, not a point target. What a radar sees of it is only the part
@@ -1059,7 +1063,7 @@ export const decoySettings = {
     // as the reference hull (cross-section 1). Twice as far the cloud is twice
     // as bright per cell; half as far, half. The cell stops widening once it is
     // as wide as the cloud itself, so there is a ceiling far beyond the ring.
-    BURN_THROUGH_REF_PX: 5000,
+    BURN_THROUGH_REF_PX: 3500,
     // Fraction of the pulse energy that survives one crossing of the cloud. Real
     // chaff is mostly empty space: it reflects, it does not wall off. A hull
     // behind the cloud is still lit and still answers — weaker, twice over (out

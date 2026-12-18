@@ -16,6 +16,14 @@ import {
 // not share.
 export class Antenna {
     private angleOffset: number = 0;
+    private dwells: number[] = [];
+
+    // A maintained contact buys one extra pulse as the dish crosses its
+    // bearing. Keep the underlying search grid intact, including both edges.
+    scheduleDwells(bearings: number[]): void {
+        this.dwells = bearings.slice();
+    }
+
     private step: number = ANTENNA_SWEEP_STEP_DEG;
     private sweepDirection: 1 | -1 = 1;
     // Where the dish is actually pointing while tracking (STT), as an absolute
@@ -51,8 +59,27 @@ export class Antenna {
         const halfAzimuth = this.getAzimuth(mode) / 2;
 
         if (this.angleOffset < -halfAzimuth || this.angleOffset > halfAzimuth) {
-            this.angleOffset = -halfAzimuth;
-            this.sweepDirection = 1;
+            // Narrowing the sector should reverse at the near stop, never
+            // teleport the beam to the opposite side.
+            this.angleOffset = Math.sign(this.angleOffset) * halfAzimuth;
+            this.sweepDirection = this.angleOffset > 0 ? -1 : 1;
+        }
+
+        if (mode === 'tws' && this.dwells.length) {
+            let nearest = -1;
+            let advance = this.step;
+            for (let i = 0; i < this.dwells.length; i++) {
+                const offset = Phaser.Math.Angle.WrapDegrees(this.dwells[i] - shipDirection);
+                const gap = (offset - this.angleOffset) * this.sweepDirection;
+                if (Math.abs(offset) <= halfAzimuth && gap >= 0 && gap <= advance) {
+                    advance = gap;
+                    nearest = i;
+                }
+            }
+            if (nearest >= 0) {
+                this.lastDirection = this.dwells.splice(nearest, 1)[0];
+                return { direction: this.lastDirection, sweepComplete: false };
+            }
         }
 
         this.angleOffset += this.step * this.sweepDirection;
@@ -67,6 +94,7 @@ export class Antenna {
             sweepComplete = true;
         }
 
+        if (sweepComplete) this.dwells.length = 0;
         this.lastDirection = shipDirection + this.angleOffset;
         return { direction: this.lastDirection, sweepComplete };
     }

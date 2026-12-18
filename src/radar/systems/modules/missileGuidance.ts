@@ -1,3 +1,5 @@
+import { MIN_GUIDED_SPEED } from '../../data/missileMotor';
+import type { ChaffCloud } from '../../../entities/decoy';
 import Phaser from 'phaser';
 import type { GasVolume, Terrain } from '../../data/types';
 import { Missile, SARHMissile, ActiveRadarMissile, InfraredMissile } from '../../../entities/missiles';
@@ -7,7 +9,6 @@ import type { GuidanceTarget } from './missileRadar';
 import type { FlightDatalink } from './flightDatalink';
 import { profileStart, profileStop } from '../../../performance/profiler';
 import {
-  MISSILE_AGE_TICK_MS,
   MISSILE_BOOST_PHASE_MAX_AGE,
   IR_PN_NAVIGATION_CONSTANT,
   LINK_TRACK_CORRELATION_PX,
@@ -34,7 +35,7 @@ export type GuidanceContext = {
   // Every hot hull but the launcher's, for the VIM-90's heat seeker. Chaff is
   // not in it: chaff is a radar reflector and has no heat to offer.
   irSources: IrSource[];
-  decoyCircles: Phaser.Geom.Circle[];
+  decoyCircles: ChaffCloud[];
   // Gas clouds in the world. A seeker is a radar like any other: the medium
   // costs it energy, so a missile fired into a cloud goes in half blind.
   gasVolumes: GasVolume[];
@@ -66,69 +67,63 @@ export type GuidanceContext = {
 // Boost phase (age < 2): hold launch heading off the rail before steering.
 
 export class MissileGuidance {
-  private ageTimer = 0;
 
-  // `onBurnout` hears of a round just before it is destroyed for running out of
-  // motor (fire control turns it into the lost-missile event).
+  // Report expiration once, including detached rounds.
   update(missiles: Missile[], delta: number, ctx: GuidanceContext, onBurnout?: (missile: Missile) => void): Missile[] {
     profileStart('missileGuidance_update');
-    // Age missiles once per real second regardless of frame rate.
-    this.ageTimer += delta;
-    let live = missiles.filter(m => m.active);
-
-    if (this.ageTimer >= MISSILE_AGE_TICK_MS) {
-      profileStart('missileGuidance_age');
-      live = live.filter(m => {
-        m.missileAge++;
-      if (m.missileAge > m.missileBurnTime) {
-          onBurnout?.(m);
-          m.destroy();
-          return false;
+    const seconds = delta / 1000;
+    const live = missiles.filter(m => {
+      if (!m.active) return false;
+      if (seconds <= 0) return true;
+      const dt = Math.min(seconds, Math.max(0, m.lifetime - m.missileAge));
+      if (dt > 0) {
+        const turn = this.steer(m, dt * 1000, ctx);
+        m.motor.advance(dt, turn, m.missileTurnSpeed * dt);
+        m.setVelocity(m.direction.x * m.missileSpeed, m.direction.y * m.missileSpeed);
+        m.missileAge += dt;
+        if (Math.abs(m.missileAge - MISSILE_BOOST_PHASE_MAX_AGE) < 1e-9) {
+          m.missileAge = MISSILE_BOOST_PHASE_MAX_AGE;
         }
-        return true;
-      });
-      this.ageTimer = 0;
-      profileStop('missileGuidance_age');
-    }
-
-    for (const missile of live) {
-      // The IR seeker has to keep its head on the source through the boost,
-      // so the VIM-90 runs its own loop from the rail on.
-      if (missile instanceof InfraredMissile) {
-        profileStart('missileGuidance_infrared');
-        this.guideInfrared(missile, delta, ctx);
-        profileStop('missileGuidance_infrared');
-        continue;
       }
-
-      const currentDirX = missile.direction.x;
-      const currentDirY = missile.direction.y;
-
-      // Phase 1 — fly straight off the rail (boost phase).
-      if (missile.missileAge < MISSILE_BOOST_PHASE_MAX_AGE) {
-        missile.updateHeading(currentDirX, currentDirY);
-        continue;
-      }
-
-      // Phase 2 — steer toward intercept.
-      profileStart('missileGuidance_missileType');
-      const dir = missile instanceof ActiveRadarMissile
-        ? this.guideActiveRadar(missile, delta, ctx)
-        : this.guideSarh(missile as SARHMissile, ctx);
-      profileStop('missileGuidance_missileType');
-
-      // No guidance source → missile flies ballistic (holds last heading).
-      if (!dir) continue;
-
-      const turn = Math.min((missile.missileTurnSpeed * delta) / 1000, 1);
-      const nx = currentDirX + (dir.x - currentDirX) * turn;
-      const ny = currentDirY + (dir.y - currentDirY) * turn;
-      const mag = Math.sqrt(nx * nx + ny * ny) || 1;
-      missile.updateHeading(nx / mag, ny / mag);
-    }
-
+      if (m.missileAge + 1e-9 >= m.lifetime) m.missileAge = m.lifetime;
+      else if (m.motor.speed > MIN_GUIDED_SPEED) return true;
+      onBurnout?.(m);
+      m.destroy();
+      return false;
+    });
     profileStop('missileGuidance_update');
     return live;
+  }
+
+  // Return the actual heading change after steering limits, in degrees.
+  private steer(missile: Missile, delta: number, ctx: GuidanceContext): number {
+    if (missile instanceof InfraredMissile) {
+      profileStart('missileGuidance_infrared');
+      const turn = this.guideInfrared(missile, delta, ctx);
+      profileStop('missileGuidance_infrared');
+      return turn;
+    }
+
+    const { x: currentDirX, y: currentDirY } = missile.direction;
+    if (missile.missileAge < MISSILE_BOOST_PHASE_MAX_AGE) return 0;
+
+    // Phase 2 — steer toward intercept.
+    profileStart('missileGuidance_missileType');
+    const dir = missile instanceof ActiveRadarMissile
+      ? this.guideActiveRadar(missile, delta, ctx)
+      : this.guideSarh(missile as SARHMissile, ctx);
+    profileStop('missileGuidance_missileType');
+
+    // No guidance source → missile flies ballistic (holds last heading).
+    if (!dir) return 0;
+
+    // Bound the change in heading, including for a waypoint directly aft.
+    const heading = Math.atan2(currentDirY, currentDirX);
+    const error = Phaser.Math.Angle.Wrap(Math.atan2(dir.y, dir.x) - heading);
+    const limit = Phaser.Math.DegToRad(missile.missileTurnSpeed) * delta / 1000;
+    const turn = Phaser.Math.Clamp(error, -limit, limit);
+    missile.updateHeading(Math.cos(heading + turn), Math.sin(heading + turn));
+    return Phaser.Math.RadToDeg(turn);
   }
 
   // VIM-90 proportional navigation: turn N times as fast as the line of sight
@@ -139,7 +134,7 @@ export class MissileGuidance {
   // is the IR missile's law. The airframe's turn limit caps the command; a
   // target that out-turns it walks out of the seeker's gimbal. The seeker
   // tracks through the boost; the airframe only starts manoeuvring after it.
-  private guideInfrared(missile: InfraredMissile, delta: number, ctx: GuidanceContext): void {
+  private guideInfrared(missile: InfraredMissile, delta: number, ctx: GuidanceContext): number {
     const headingDeg = Phaser.Math.RadToDeg(Math.atan2(missile.direction.y, missile.direction.x));
     const los = missile.seeker.update(
       { x: missile.x, y: missile.y }, headingDeg, delta, ctx.irSources, ctx.gasVolumes, ctx.terrain,
@@ -156,6 +151,7 @@ export class MissileGuidance {
     }
     const rad = Phaser.Math.DegToRad(headingDeg + turnDeg);
     missile.updateHeading(Math.cos(rad), Math.sin(rad));
+    return turnDeg;
   }
 
   // SARH (VIM-177): homes on energy the launching ship reflects off the target,
@@ -169,7 +165,7 @@ export class MissileGuidance {
   // the coast.
   private guideSarh(missile: SARHMissile, ctx: GuidanceContext): { x: number; y: number } | null {
     const track = ctx.sttTrack;
-    if (!track) return null;
+    if (!track || track.id !== missile.targetId) return null;
 
     const from = { x: missile.x, y: missile.y };
     return this.interceptVector(
@@ -222,17 +218,18 @@ export class MissileGuidance {
         missile.missileRadar.setFriendPicture(ctx.datalink.wingmen(launcher.id, ctx.now));
       }
       const headingDeg = Phaser.Math.RadToDeg(Math.atan2(missile.direction.y, missile.direction.x));
-      const target = missile.missileRadar.update(
+      missile.missileRadar.update(
         from, headingDeg, delta, ctx.targets, ctx.decoyCircles, ctx.gasVolumes, ctx.terrain, ctx.now,
       );
-      if (target) {
+      // Use only the seeker's filtered picture, including its short coast
+      // through a dropout. The route or uplink resumes once lock is lost.
+      const estimate = missile.missileRadar.getEstimate();
+      if (estimate) {
+        const { position, velocity } = estimate;
         return this.interceptVector(
-          from,
-          { x: target.x, y: target.y },
-          target.getDirection(),
-          target.getSpeed(),
-          missile.missileSpeed,
-        ) ?? this.pursue(from, target);
+          from, position, Phaser.Math.RadToDeg(Math.atan2(velocity.y, velocity.x)),
+          Math.hypot(velocity.x, velocity.y), missile.missileSpeed,
+        ) ?? this.pursue(from, position);
       }
       // Active but still searching: keep flying the commanded heading.
       const route = missile.waypointRoute;

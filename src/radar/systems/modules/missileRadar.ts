@@ -1,3 +1,4 @@
+import type { ChaffCloud } from '../../../entities/decoy';
 import Phaser from 'phaser';
 import type { Vector2 } from '../../../types';
 import type { GasVolume, Terrain } from '../../data/types';
@@ -6,20 +7,25 @@ import { correlatesWithPpli, type Ppli } from './flightDatalink';
 import { RWR_SEEKER_KEY_PREFIX, type EmitterSignature } from './rwr';
 import {
   CFAR_REFERENCE_CELLS,
+  CFAR_THRESHOLD_FACTOR,
+  MTI_ACTIVATION_DENSITY,
   CLUTTER_CELL_PX,
   MISSILE_RADAR_MAX_MISSED_LOCK_FRAMES,
   MISSILE_SEEKER_BEAM_DEG,
   MISSILE_SEEKER_MIN_SIGNAL,
   MISSILE_SEEKER_SLEW_RATE_DEG_PER_SEC,
+  STT_RANGE_GATE_PX,
   TRACK_FILTER_ALPHA,
   TRACK_FILTER_BETA,
 } from '../../data/radarGameSettings';
 import {
+  chaffTransmission,
   crossSection,
   dopplerNotchGain,
   echoHorizonPx,
   emissionSignal,
   gasTransmission,
+  gasClutterAt,
   isIntercepted,
   radialSpeed,
   returnSignal,
@@ -45,8 +51,6 @@ export type GuidanceTarget = {
   y: number;
   active: boolean;
   body?: Phaser.Physics.Arcade.Body | Phaser.Physics.Arcade.StaticBody | MatterJS.BodyType | null;
-  getDirection(): number;
-  getSpeed(): number;
   radar?: {
     rwrReceiver: {
       receive(
@@ -74,8 +78,8 @@ type MissileRadarMode = 'off' | 'rws' | 'stt';
 //
 // Track is held by geometry, not by identity: the seeker points its gimbal at
 // where it estimates the target to be, and re-detects whatever is inside the
-// narrow beam that frame. A target that out-turns the gimbal falls out of the
-// beam; a different ship that wanders into it gets locked instead.
+// tracking beam and predicted range gate. Only a return inside both can
+// take over the lock before the coast ends.
 export class MissileRadar {
   // Unique RWR emitter key per seeker, so each inbound missile shows up as its
   // own contact on a victim's warning receiver. The prefix is the RWR's own
@@ -113,6 +117,10 @@ export class MissileRadar {
   private readonly raycaster = new Ray();
 
   isActive(): boolean { return this.mode !== 'off'; }
+  getEstimate(): { position: Readonly<Vector2>; velocity: Readonly<Vector2> } | null {
+    return this.estPos ? { position: this.estPos, velocity: this.estVel } : null;
+  }
+
   getLockedTargetId(): number | null { return this.lockedTargetId; }
   // Seeker envelope, exposed so the HUD can draw the "what the missile sees"
   // cone once the radar is live.
@@ -138,18 +146,17 @@ export class MissileRadar {
   }
 
   // Run the seeker for one frame; returns the target it is tracking, or null.
-  // Chaff (decoyCircles) in the line to a target can mask its return, gas
-  // taxes it, and terrain between the seeker and a hull shadows it.
+  // Chaff and gas weaken the echo. Solid terrain blocks it.
   // The seeker's emission also feeds victims' RWRs: every ship in the search
   // cone gets a search contact, everything in the tracking beam a lock warning
-  // ("pitbull") — chaff masks the return, not the illumination. Being warned is
+  // ("pitbull"). Chaff affects the echo. Receiving a warning is
   // one-way, so it reaches past the seeker's own envelope (see isHeardBy).
   update(
     pos: Vector2,
     headingDeg: number,
     delta: number,
     targets: GuidanceTarget[],
-    decoyCircles: Phaser.Geom.Circle[] = [],
+    decoyCircles: ChaffCloud[] = [],
     gasVolumes: GasVolume[] = [],
     terrain: Terrain[] = [],
     now = 0,
@@ -211,7 +218,7 @@ export class MissileRadar {
     }
 
     // Still searching: everything inside the cone detects the emission as an
-    // (unlocked) RWR contact — chaff masks the return, not the illumination.
+    // (unlocked) RWR contact even if chaff suppresses the echo.
     for (const t of targets) {
       if (t.active
         && this.inCone(pos, headingDeg, t, this.searchAzimuthDeg)
@@ -256,23 +263,29 @@ export class MissileRadar {
     coneCentreDeg: number,
     coneHalfDeg: number,
     targets: GuidanceTarget[],
-    decoyCircles: Phaser.Geom.Circle[],
+    decoyCircles: ChaffCloud[],
     gasVolumes: GasVolume[],
     terrain: Terrain[],
   ): GuidanceTarget | null {
     const reach = echoHorizonPx(this.range);
     let best: GuidanceTarget | null = null;
     let bestDist = Infinity;
+    const gateRange = this.estPos && Phaser.Math.Distance.Between(
+      pos.x, pos.y, this.estPos.x + this.estVel.x, this.estPos.y + this.estVel.y,
+    );
     for (const t of targets) {
       if (!t.active) continue;
       const d = Phaser.Math.Distance.Between(pos.x, pos.y, t.x, t.y);
       if (d > reach || d >= bestDist) continue;
+      // An unrelated contact crossing the beam at a different range
+      // cannot take over a lock until the existing gate has coasted out.
+      if (gateRange !== null && Math.abs(d - gateRange) > STT_RANGE_GATE_PX) continue;
       if (correlatesWithPpli({ x: t.x, y: t.y }, this.friends, this.now)) continue;
       if (!this.inCone(pos, coneCentreDeg, t, coneHalfDeg)) continue;
-      if (this.isMaskedByDecoy(pos, t, decoyCircles)) continue;
-      const signal = this.returnStrength(pos, t, gasVolumes, terrain)
+      const signal = this.returnStrength(pos, t, gasVolumes, terrain, decoyCircles)
         * this.clutterFilter(pos, t, decoyCircles, terrain);
-      if (signal < MISSILE_SEEKER_MIN_SIGNAL) continue;
+      const floor = 1 + CFAR_THRESHOLD_FACTOR * gasClutterAt(t, gasVolumes);
+      if (signal < MISSILE_SEEKER_MIN_SIGNAL * floor) continue;
       bestDist = d;
       best = t;
     }
@@ -284,7 +297,7 @@ export class MissileRadar {
     pos: Vector2,
     beamDirDeg: number,
     targets: GuidanceTarget[],
-    decoyCircles: Phaser.Geom.Circle[],
+    decoyCircles: ChaffCloud[],
     gasVolumes: GasVolume[],
     terrain: Terrain[],
   ): GuidanceTarget | null {
@@ -347,6 +360,7 @@ export class MissileRadar {
     target: GuidanceTarget,
     gasVolumes: GasVolume[],
     terrain: Terrain[],
+    decoyCircles: ChaffCloud[],
   ): number {
     const line = new Phaser.Geom.Line(pos.x, pos.y, target.x, target.y);
     const hit = this.raycaster.nearestPartHit(line, target);
@@ -364,7 +378,7 @@ export class MissileRadar {
     const normal = hit ? this.raycaster.surfaceNormalAt(hit.part, hit.point) : beamDir;
     const rcs = crossSection(this.raycaster.getBodyPolygons(target), pos)
       * specularFactor(beamDir, normal);
-    const transmission = gasTransmission(pos, point, gasVolumes);
+    const transmission = gasTransmission(pos, point, gasVolumes) * chaffTransmission(pos, point, decoyCircles);
     return returnSignal(range, this.range, rcs, transmission);
   }
 
@@ -380,10 +394,10 @@ export class MissileRadar {
   private clutterFilter(
     pos: Vector2,
     t: GuidanceTarget,
-    decoyCircles: Phaser.Geom.Circle[],
+    decoyCircles: ChaffCloud[],
     terrain: Terrain[],
   ): number {
-    const nearChaff = decoyCircles.some(c =>
+    const nearChaff = decoyCircles.some(c => c.density >= MTI_ACTIVATION_DENSITY &&
       Phaser.Math.Distance.Between(c.x, c.y, t.x, t.y) <= c.radius + SEEKER_CLUTTER_REACH_PX);
     const nearRock = !nearChaff && terrain.some(body => {
       if (!body.active || !body.body) return false;
@@ -425,31 +439,13 @@ export class MissileRadar {
     pos: Vector2,
     headingDeg: number,
     targets: GuidanceTarget[],
-    decoyCircles: Phaser.Geom.Circle[],
+    decoyCircles: ChaffCloud[],
     gasVolumes: GasVolume[],
     terrain: Terrain[],
   ): GuidanceTarget | null {
     return this.nearestDetected(
       pos, headingDeg, this.searchAzimuthDeg, targets, decoyCircles, gasVolumes, terrain,
     );
-  }
-
-  // True if a chaff cloud stands nearer along the line than the target: the
-  // cloud is a reflector, so it returns before the target does and the
-  // seeker's gate never sees past it — the same nearest-wins rule the ship
-  // radar's sweep competes under. Deterministic, not a coin flip: what hides
-  // the target is the cloud's own echo, not a dice roll.
-  private isMaskedByDecoy(pos: Vector2, t: GuidanceTarget, decoyCircles: Phaser.Geom.Circle[]): boolean {
-    if (decoyCircles.length === 0) return false;
-    const targetDist = Phaser.Math.Distance.Between(pos.x, pos.y, t.x, t.y);
-    const line = new Phaser.Geom.Line(pos.x, pos.y, t.x, t.y);
-    for (const circle of decoyCircles) {
-      if (Phaser.Math.Distance.Between(pos.x, pos.y, circle.x, circle.y) < targetDist
-        && Phaser.Geom.Intersects.LineToCircle(line, circle)) {
-        return true;
-      }
-    }
-    return false;
   }
 
   private inCone(pos: Vector2, centreDeg: number, t: GuidanceTarget, halfWidthDeg: number): boolean {

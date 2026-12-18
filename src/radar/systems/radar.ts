@@ -1,3 +1,4 @@
+import type { ChaffCloud } from '../../entities/decoy';
 import Phaser from "phaser";
 import { IffCode, PlayerShip, Target } from "../../entities/ship";
 
@@ -22,6 +23,7 @@ import { EngineeringLog } from "../data/engineeringLog";
 import {
     beamGain,
     chaffCellCrossSection,
+    chaffTransmission,
     crossSection,
     emissionSignal,
     isIntercepted,
@@ -50,8 +52,6 @@ import {
     ANTENNA_AZIMUTH_DEG_BY_MODE,
     ANTENNA_SLEW_RATE_DEG_PER_SEC,
     ANTENNA_SWEEP_STEP_DEG,
-    CLUTTER_GAS_DENSITY,
-    CLUTTER_CHAFF_DENSITY,
     CLUTTER_TERRAIN_DENSITY,
     ENGINEERING_STT_REPEAT_MS,
     JAMMER_HUD_STANDBY_COLOR,
@@ -76,6 +76,10 @@ import {
     decoySettings,
 } from "../data/radarGameSettings";
 
+type ChaffCrossing = { entry: Phaser.Math.Vector2; exit: Phaser.Math.Vector2; cloud: ChaffCloud };
+
+type ReceivedBurst = { error: JammerError; power: number; bearingDeg: number };
+
 export class Radar {
     private owner: RadarHost | null = null;
     private emitterSignature: EmitterSignature = 'ship-radar';
@@ -96,6 +100,8 @@ export class Radar {
     private lastBeamDirection = 0;
 
     private trackingComputer: TrackingComputer = new TrackingComputer();
+    private sweepFrames = 0;
+    private twsFrames: number = ANTENNA_AZIMUTH_DEG_BY_MODE.tws / ANTENNA_SWEEP_STEP_DEG;
     private sweepBuffer: BeamHit[] = [];
     // Thermal false alarms accumulated for the sweep in progress. Kept apart
     // from sweepBuffer: these are already-decided detections (the false-alarm
@@ -165,14 +171,12 @@ export class Radar {
     // once: a bloom of zero-Doppler echo is how a set knows a cloud was laid.
     private chaffSightings: { x: number; y: number; firstSeen: number; lastSeen: number }[] = [];
 
-    // Jamming captured if an enemy jammer painted us during the current RWS
-    // sweep: its rolled offset and its range from us, so the energy contest
-    // (does the burst out-shout the echo we actually caught?) can be judged at
-    // sweepComplete with the sweep's real signal in hand. Cleared after use.
+    // Each burst has a stable error object for its duration. Integrate only
+    // the pulses that painted that emitter, even with multiple jammers.
+    private readonly jammedDwells = new Map<JammerError, ReceivedBurst & { hits: BeamHit[] }>();
     // The listeners whose warning-receiver antenna the search beam is resting
     // on, so one passage of the beam over an antenna is judged once.
     private beamOnAntenna = new Set<Entity['id']>();
-    private sweepJamming: { error: JammerError; range: number; bearingDeg: number } | null = null;
 
     public eventEmitter = new RadarEventEmitter();
 
@@ -310,8 +314,7 @@ export class Radar {
         if (this.mode === 'stt') this.clearSttState();
         this.mode = 'irst';
         this.trackingComputer.setTracks([]);
-        this.sweepBuffer = [];
-        this.falseAlarmBuffer = [];
+        this.resetSweep();
     }
 
     // Lock the IRST onto the heat source nearest the nose (the lock key, in
@@ -367,7 +370,18 @@ export class Radar {
             : null);
     }
 
+    private planScan = true;
+
+    private resetSweep(): void {
+        this.planScan = true;
+        this.sweepFrames = 0;
+        this.sweepBuffer = [];
+        this.falseAlarmBuffer = [];
+        this.jammedDwells.clear();
+    }
+
     setMode(mode: Mode): void {
+        if (mode !== this.mode) this.resetSweep();
         if (mode !== 'irst') this.leaveIrst();
         this.mode = mode;
     }
@@ -399,8 +413,7 @@ export class Radar {
             this.trackingComputer.setTracks([]);
         }
         this.mode = 'rws';
-        this.sweepBuffer = [];
-        this.falseAlarmBuffer = [];
+        this.resetSweep();
     }
 
     enterTws(): void {
@@ -410,8 +423,7 @@ export class Radar {
             this.trackingComputer.setTracks([]);
         }
         this.mode = 'tws';
-        this.sweepBuffer = [];
-        this.falseAlarmBuffer = [];
+        this.resetSweep();
     }
 
     private clearSttState(): void {
@@ -435,8 +447,7 @@ export class Radar {
         }
         this.mode = 'emcon';
         this.trackingComputer.setTracks([]);
-        this.sweepBuffer = [];
-        this.falseAlarmBuffer = [];
+        this.resetSweep();
     }
 
     // ── STT lock management ────────────────────────────────────────────────
@@ -485,8 +496,7 @@ export class Radar {
 
         // Discard all other tracks — STT focuses entirely on one target.
         this.trackingComputer.setTracks([best]);
-        this.sweepBuffer = [];
-        this.falseAlarmBuffer = [];
+        this.resetSweep();
     }
 
     exitStt(): void {
@@ -494,8 +504,7 @@ export class Radar {
         this.mode = 'rws';
         // Clear the STT track; RWS will rebuild contacts from scratch.
         this.trackingComputer.setTracks([]);
-        this.sweepBuffer = [];
-        this.falseAlarmBuffer = [];
+        this.resetSweep();
     }
 
     getSttTrack(): Track | null {
@@ -592,6 +601,7 @@ export class Radar {
             this.owner.id,
             this.getHostileTracks().filter(track => track.age >= LINK_TRACK_MIN_AGE_SCANS),
             this.scene.time.now,
+            this.trackVelocityFrames(),
         );
     }
 
@@ -792,6 +802,32 @@ export class Radar {
         return this.fireControl.hasFullVim220Route();
     }
 
+    private shootContext(only?: Track) {
+        const tracks = this.displayedTracks();
+        return {
+            ship: this.ownerShip(),
+            sttTrack: this.displayedSttTrack(),
+            tracks: only ? tracks.filter(t => t.id === only.id) : tracks,
+            designatedId: this.designatedTrackId,
+            irstLockBearing: this.irst?.getLock()?.bearingDeg ?? null,
+            irWorld: this.irWorld,
+        };
+    }
+
+    trackVelocityFrames(): number {
+        if (this.mode === 'stt') return 1;
+        if (this.mode === 'tws') return this.twsFrames;
+        return ANTENNA_AZIMUTH_DEG_BY_MODE[this.mode] / ANTENNA_SWEEP_STEP_DEG || 1;
+    }
+
+    getLaunchEnvelope() {
+        // The first STT samples still carry the previous search sweep's velocity.
+        if (this.mode === 'stt' && this.sttAcquireFrames > 0) return null;
+        if (this.mode !== 'stt' && this.mode !== 'tws') return null;
+        return this.fireControl.getLaunchEnvelope(this.mode, this.shootContext(),
+            this.trackVelocityFrames());
+    }
+
     // Fire the weapon matching the current mode (STT → VIM-177, TWS → VIM-220).
     // The radar supplies the track picture; FireControl owns the launch. A
     // confirmed launch fires a 'missile-fired' event on this radar's own
@@ -803,15 +839,7 @@ export class Radar {
     // `only` confines a TWS shot to that track: a flight member shooting its
     // sorted group does not spend a round on the other member's.
     shoot(only?: Track): boolean {
-        const tracks = this.displayedTracks();
-        const ctx = {
-            ship: this.ownerShip(),
-            sttTrack: this.displayedSttTrack(),
-            tracks: only ? tracks.filter(t => t.id === only.id) : tracks,
-            designatedId: this.designatedTrack()?.id ?? null,
-            irstLockBearing: this.irst?.getLock()?.bearingDeg ?? null,
-            irWorld: this.irWorld,
-        };
+        const ctx = this.shootContext(only);
         const fired = this.fireControl.shoot(this.mode, ctx);
         if (fired) {
             this.eventEmitter.emitMissileFired(fired, this.fireControl.getLastAim());
@@ -856,7 +884,7 @@ export class Radar {
         _direction: number,
         entities: Entity[],
         graphics: Phaser.GameObjects.Graphics,
-        decoyCircles: Phaser.Geom.Circle[] = [],
+        decoyCircles: ChaffCloud[] = [],
         terrain: Terrain[] = [],
         gasVolumes: GasVolume[] = [],
     ): void {
@@ -875,6 +903,7 @@ export class Radar {
         // Advance jammer active/cooldown state before any isActive() check.
         this.jammer.tick(this.scene.time.now);
         // Drop clutter whose source has moved on.
+        this.cfarDetector.setGasVolumes(gasVolumes);
         this.cfarDetector.tick(this.scene.time.now);
 
         // Update the weapons system every frame regardless of radar mode. The
@@ -957,7 +986,7 @@ export class Radar {
         shipDirection: number,
         entities: Entity[],
         graphics: Phaser.GameObjects.Graphics,
-        decoyCircles: Phaser.Geom.Circle[],
+        decoyCircles: ChaffCloud[],
         terrain: Terrain[],
         gasVolumes: GasVolume[],
     ): void {
@@ -966,12 +995,28 @@ export class Radar {
         const scanStartAngle = shipDirection - scanWidth / 2;
         const scanEndAngle = shipDirection + scanWidth / 2;
 
+        this.sweepFrames++;
+        if (this.planScan) {
+            this.planScan = false;
+            if (this.mode === 'tws') {
+                const priority = (t: Track) => t.id === this.designatedTrackId ? 2
+                    : this.fireControl.supportingTrack(t.id) ? 1 : 0;
+                const bearings = this.displayedTracks()
+                    .sort((a, b) => priority(b) - priority(a) || b.confidence - a.confidence)
+                    .slice(0, MAX_TWS_TRACKS)
+                    .map(t => {
+                        const p = this.trackingComputer.getPredictedPos(t.id) ?? t.pos;
+                        return Phaser.Math.RadToDeg(Math.atan2(p.y - ownerPos.y, p.x - ownerPos.x));
+                    });
+                this.antenna.scheduleDwells(bearings);
+            }
+        }
         const { direction: pulseDirection, sweepComplete } = this.antenna.update(this.mode, shipDirection);
         this.lastBeamDirection = pulseDirection;
         const pulse = this.emitter.sendPulse(ownerPos, pulseDirection, scanWidth);
         // A phased array's gain falls off the further the beam scans from its
         // own boresight; a mechanical dish's scanAngleDeg is always 0, so this
-        // is a no-op (factor 1) for the antenna every current scenario uses.
+        // is a no-op (factor 1) for a mechanical dish.
         const scanGain = beamGain(scanWidth) * scanLossFactor(this.antenna.scanAngleDeg(shipDirection));
 
         this.radarRenderer?.update({
@@ -981,6 +1026,7 @@ export class Radar {
             vim220Waypoints: this.fireControl.getWaypoints(), pulse,
             vim220TimeToActive: this.fireControl.getLastVim220TimeToActive(),
             missileRange: this.fireControl.getActiveMissileRange(),
+            envelope: this.getLaunchEnvelope(),
             jammerStatus: this.getJammerHudStatus(),
             vim220WaypointAlpha: this.fireControl.getWaypointAlpha(),
             iffHint: this.iffHintReady(),
@@ -998,14 +1044,16 @@ export class Radar {
         // The off-beam sidelobe test only runs on sweepComplete (see
         // illuminateRwr) — once per leg, not once per frame.
         this.illuminateRwr(targets, ownerPos, false, gasVolumes, scanGain, sweepComplete, pulseDirection, RADAR_BEAM_WIDTH_DEG);
-        this.registerJammingStrobes(targets, ownerPos);
-
-        // If an enemy jammer paints us this frame, remember its spoof error
-        // and its range for the rest of the sweep — at sweepComplete the
-        // buffered hits are judged against the burst's energy before anything
-        // is rewritten.
-        const jamming = this.detectJamming(targets, [pulse.line], ownerPos);
-        if (jamming) this.sweepJamming = jamming;
+        const burst = this.detectJamming(targets, [pulse.line], ownerPos, terrain, gasVolumes, scanGain);
+        let buffer = this.sweepBuffer;
+        if (burst) {
+            let dwell = this.jammedDwells.get(burst.error);
+            if (!dwell) {
+                dwell = { ...burst, hits: [] };
+                this.jammedDwells.set(burst.error, dwell);
+            }
+            buffer = dwell.hits;
+        }
 
         // What the ray lights up (reflectorsAlong). The pencil ray is its own
         // beam boresight, so hits are pattern-weighted at the pencil's width.
@@ -1031,29 +1079,16 @@ export class Radar {
             // the whole run of the ray through it, so the clutter filter
             // switches in around it (and its own echo, sitting still, is the
             // first thing that filter takes out).
-            this.sweepBuffer.push(...lit.chaff.hits);
+            for (const hit of lit.chaff.hits) hit.pulseGain = scanGain;
+            buffer.push(...lit.chaff.hits);
             this.logChaffClutter(lit.chaff);
         }
         // Gas and chaff only weaken a hull's echo, so they go into the hit's
         // signal budget, to be weighed against range and hull size when the
         // sweep is processed.
-        if (lit.ship) this.sweepBuffer.push(lit.ship);
-
-        // Volume clutter: gas returns a diffuse floor across the cells it
-        // occupies, logged along its spine rather than gated by this frame's
-        // beam direction — a simplification (a real set only logs clutter
-        // where it has actually looked), reasonable for a medium diffuse
-        // enough that a single ray's worth of sampling would not represent it
-        // fairly either way.
-        for (const gas of gasVolumes) {
-            const density = CLUTTER_GAS_DENSITY * gas.density;
-            this.cfarDetector.addClutter({ x: gas.line.x1, y: gas.line.y1 }, density, this.scene.time.now);
-            this.cfarDetector.addClutter({ x: gas.line.x2, y: gas.line.y2 }, density, this.scene.time.now);
-            this.cfarDetector.addClutter(
-                { x: (gas.line.x1 + gas.line.x2) / 2, y: (gas.line.y1 + gas.line.y2) / 2 },
-                density,
-                this.scene.time.now,
-            );
+        if (lit.ship) {
+            lit.ship.pulseGain = scanGain;
+            buffer.push(lit.ship);
         }
 
         // Thermal false alarm, rolled by the detector whose threshold the
@@ -1076,55 +1111,42 @@ export class Radar {
             const now = this.scene.time.now;
             const narrating = this.narrating();
             const report = narrating ? this.hitReporter(false) : undefined;
-            // The jammer must first win the energy contest: its burst is
-            // judged against the signal the sweep's real echoes actually
-            // carry (nominal — scintillation and CFAR ride on top). Only a
-            // burst that out-shouts them rewrites the sweep into one coherent
-            // false track; a weaker one loses and the real returns process
-            // normally — burn-through is the fourth-power range law doing its
-            // work. False alarms are neither an echo nor a spoof: they are
-            // noise, appended untouched either way.
-            let processed: RadarReturn[];
+            const processed: RadarReturn[] = [];
             let contest: JammingContest | null = null;
-            if (this.sweepJamming) {
-                const jam = jammerSignal(this.sweepJamming.range, this.range);
-                const signal = this.receiver.dwellSignal(this.sweepBuffer, ownerPos, this.range, scanGain);
-                const jammed = signal > 0 && jam >= signal;
-                contest = {
-                    bearingDeg: this.sweepJamming.bearingDeg,
-                    jammerSignal: jam,
-                    echoSignal: signal,
-                    jammed,
-                    spoofBearingDeg: jammed ? this.sweepJamming.bearingDeg + this.sweepJamming.error.angle : null,
-                };
+            const raw = this.receiverVideoRenderer && this.jammedDwells.size ? this.sweepBuffer.slice() : null;
+            for (const { hits, power, bearingDeg, error } of this.jammedDwells.values()) {
+                raw?.push(...hits);
+                const signal = this.receiver.dwellSignal(hits, ownerPos, this.range, scanGain);
+                const jammed = signal > 0 && power >= signal;
+                // The video has one strobe readout. Show the strongest burst.
+                if (!contest || power > contest.jammerSignal) {
+                    contest = {
+                        bearingDeg, jammerSignal: power, echoSignal: signal, jammed,
+                        spoofBearingDeg: jammed ? bearingDeg + error.angle : null,
+                    };
+                }
                 if (narrating) {
                     const verdict = signal <= 0 ? 'no echo to contest'
-                        : jammed ? 'burst won, the sweep is rewritten into one false track'
-                            : 'burst lost, real returns processed';
-                    const ratio = signal > 0 ? `J/S ${(jam / signal).toFixed(2)} ` : '';
-                    this.narrate('jammer', `${ratio}(burst ${jam.toFixed(2)} vs echo ${signal.toFixed(2)}) → ${verdict}`);
+                        : jammed ? 'burst won, displaced echo' : 'burn-through';
+                    this.narrate('jammer', `${bearingDeg.toFixed(1)}° burst ${power.toFixed(2)} vs echo ${signal.toFixed(2)} → ${verdict}`);
                 }
-                processed = jammed
-                    ? this.receiver.createFakeHits(this.sweepBuffer, ownerPos, this.range, this.sweepJamming.error, scanGain, jam)
-                    : this.receiver.processHits(
-                        this.sweepBuffer, ownerPos, this.range, scanGain,
-                        point => this.cfarDetector.noiseFloorMultiplier(point, now),
-                        (point, speed) => this.cfarDetector.notchGain(point, speed, now),
-                        report,
-                    );
-            } else {
-                processed = this.receiver.processHits(
-                    this.sweepBuffer, ownerPos, this.range, scanGain,
-                    point => this.cfarDetector.noiseFloorMultiplier(point, now),
-                    (point, speed) => this.cfarDetector.notchGain(point, speed, now),
-                    report,
-                );
+                if (jammed) {
+                    processed.push(...this.receiver.createFakeHits(hits, ownerPos, this.range, error, scanGain, power));
+                } else {
+                    this.sweepBuffer.push(...hits);
+                }
             }
+            processed.push(...this.receiver.processHits(
+                this.sweepBuffer, ownerPos, this.range, scanGain,
+                point => this.cfarDetector.noiseFloorMultiplier(point, now),
+                (point, speed) => this.cfarDetector.notchGain(point, speed, now),
+                report,
+            ));
             // Every echo the sweep caught, measured before the detector
             // decided on any of them, and the jamming contest if one was run
             // — what the receiver video ring draws and prints.
             if (this.receiverVideoRenderer) {
-                const received = this.receiver.measure(this.sweepBuffer, ownerPos, this.range, scanGain);
+                const received = this.receiver.measure(raw ?? this.sweepBuffer, ownerPos, this.range, scanGain);
                 this.receiverVideoRenderer.update(received, contest);
                 this.receiverVideoRenderer.printSweep(received, contest);
             }
@@ -1133,16 +1155,25 @@ export class Radar {
             // MTI gate rides the same picture (search modes only — STT stares
             // rather than builds a picture): the clutter map decides whether a
             // contact's motion is even worth judging.
+            // The designation and supported local shots get first claim on
+            // slots. A coast still expires on the normal missed-scan limit.
+            // Only full passes describe the nominal velocity sampling interval.
+            if (this.mode === 'tws' && this.sweepFrames >= ANTENNA_AZIMUTH_DEG_BY_MODE.tws / ANTENNA_SWEEP_STEP_DEG) {
+                this.twsFrames = this.sweepFrames;
+            }
             const maxTracks = this.mode === 'tws' ? MAX_TWS_TRACKS : Infinity;
             this.trackingComputer.setObserver(narrating ? this.trackerObserver : null);
             this.trackingComputer.update(returns, ownerPos, {
                 maxTracks,
+                priority: this.mode === 'tws' ? track => {
+                    if (this.isFriendlyTrack(track) || !this.withinDisplayRange(ownerPos, track.pos)) return 0;
+                    if (track.id === this.designatedTrackId) return 3;
+                    return this.fireControl.supportingTrack(track.id) ? 2 : 1;
+                } : undefined,
                 mtiClutterDensity: point => this.cfarDetector.clutterDensity(point, now),
                 now,
             });
-            this.sweepBuffer = [];
-            this.falseAlarmBuffer = [];
-            this.sweepJamming = null;
+            this.resetSweep();
         }
 
         const designated = this.designatedTrack()?.id;
@@ -1173,7 +1204,7 @@ export class Radar {
         shipDirection: number,
         entities: Entity[],
         graphics: Phaser.GameObjects.Graphics,
-        decoyCircles: Phaser.Geom.Circle[],
+        decoyCircles: ChaffCloud[],
         terrain: Terrain[],
         gasVolumes: GasVolume[],
     ): void {
@@ -1240,6 +1271,7 @@ export class Radar {
             vim220Waypoints: this.fireControl.getWaypoints(), pulse, sttMode: true,
             vim220TimeToActive: this.fireControl.getLastVim220TimeToActive(),
             missileRange: this.fireControl.getActiveMissileRange(),
+            envelope: this.getLaunchEnvelope(),
             jammerStatus: this.getJammerHudStatus(),
             vim220WaypointAlpha: this.fireControl.getWaypointAlpha(),
             iffHint: this.iffHintReady(),
@@ -1293,11 +1325,11 @@ export class Radar {
         // echo drowns frame after frame until the missed-frame counter breaks
         // the lock; closing in, the echo's fourth power overtakes the burst's
         // square and the lock burns through.
-        const jamming = this.detectJamming(targets, beamLines, ownerPos);
+        const jamming = this.detectJamming(targets, beamLines, ownerPos, terrain, gasVolumes, sttGain);
         let hits = gatedHits;
         let contest: JammingContest | null = null;
         if (jamming) {
-            const jam = jammerSignal(jamming.range, this.range, sttGain);
+            const jam = jamming.power;
             const signal = this.receiver.dwellSignal(gatedHits, ownerPos, this.range, sttGain);
             const swallow = 1 - jammedDetectionProbability(signal, jam);
             if (Math.random() < swallow) hits = [];
@@ -1323,7 +1355,6 @@ export class Radar {
         // illuminateRwr); a ship not the lock's target still gets the plain
         // main-beam test whenever the beam happens to cross it.
         this.illuminateRwr(targets, ownerPos, true, gasVolumes, sttGain, false, lockDir, beamWidth);
-        this.registerJammingStrobes(targets, ownerPos);
 
         // The narrow STT beam concentrates the same energy onto a smaller
         // patch of sky — see beamGain in data/signalPath.ts — which is why a
@@ -1469,6 +1500,7 @@ export class Radar {
             vim220Waypoints: this.fireControl.getWaypoints(),
             vim220TimeToActive: this.fireControl.getLastVim220TimeToActive(),
             missileRange: this.fireControl.getActiveMissileRange(),
+            envelope: this.getLaunchEnvelope(),
             jammerStatus: this.getJammerHudStatus(),
             vim220WaypointAlpha: this.fireControl.getWaypointAlpha(),
             standbyLabel,
@@ -1558,7 +1590,7 @@ export class Radar {
             const locked = isLocked && inMainBeam;
             // A lock that is guiding a VIM-177 sounds different from one that
             // is only tracking: the target's RWR reads it as the missile.
-            const signature = locked && this.fireControl.isGuidingSarh() ? 'vim177-illuminator' : this.searchSignature();
+            const signature = locked && this.fireControl.isGuidingSarh(this.sttTrackId) ? 'vim177-illuminator' : this.searchSignature();
             entity.radar.rwrReceiver.receive(
                 String(this.owner?.id ?? 'unknown'), bearingDeg, locked, now, false, signature, inMainBeam,
             );
@@ -1577,60 +1609,39 @@ export class Radar {
         this.emitterSignature = signature;
     }
 
-    // The jammer affecting us this frame and its range from us — the inputs
-    // the energy contest runs on — or null. A jammer affects us only when our
-    // beam actually paints the jamming ship *and* we (the emitter) sit inside
-    // its jamming cone.
+    // The RWR hears all unobstructed bursts in coverage. Only the strongest
+    // jammer painted by this pulse competes with the echoes in its beam.
     private detectJamming(
         targets: Entity[],
         lines: Phaser.Geom.Line[],
         ownerPos: { x: number; y: number },
-    ): { error: JammerError; range: number; bearingDeg: number } | null {
+        terrain: Terrain[],
+        gasVolumes: GasVolume[],
+        gain: number,
+    ): ReceivedBurst | null {
+        let strongest: ReceivedBurst | null = null;
         for (const entity of targets) {
-            if (!this.hasRadar(entity)) continue;
-            if (!entity.radar.jammer.isActive()) continue;
-
+            if (!this.hasRadar(entity) || !entity.radar.jammer.isActive()) continue;
+            const jammer = entity.radar.jammer;
+            const pos = entity.getPosition();
+            if (!jammer.covers(pos, entity.getDirection(), ownerPos, this.range)) continue;
+            if (this.raycaster.isOccluded(ownerPos, pos, terrain)) continue;
+            const transmission = gasTransmission(ownerPos, pos, gasVolumes);
+            const range = Math.hypot(pos.x - ownerPos.x, pos.y - ownerPos.y);
+            const incident = jammerSignal(range, this.range) * transmission;
+            if (incident <= 0) continue;
+            const bearingDeg = Phaser.Math.RadToDeg(Math.atan2(pos.y - ownerPos.y, pos.x - ownerPos.x));
+            if (isIntercepted(incident)) {
+                this.rwrReceiver.receive(String(entity.id), bearingDeg, false, this.scene.time.now, true);
+            }
+            const power = incident * gain;
+            if (strongest && strongest.power >= power) continue;
             const polygon = this.raycaster.getBodyPolygons(entity);
-            if (!lines.some(line => Phaser.Geom.Intersects.GetLineToPolygon(line, polygon))) continue;
-
-            if (entity.radar.jammer.covers(entity.getPosition(), entity.getDirection(), ownerPos, this.range)) {
-                return {
-                    error: entity.radar.jammer.getError(),
-                    range: Phaser.Math.Distance.Between(
-                        ownerPos.x, ownerPos.y, entity.getPosition().x, entity.getPosition().y,
-                    ),
-                    bearingDeg: Phaser.Math.RadToDeg(
-                        Math.atan2(entity.getPosition().y - ownerPos.y, entity.getPosition().x - ownerPos.x),
-                    ),
-                };
+            if (lines.some(line => Phaser.Geom.Intersects.GetLineToPolygon(line, polygon))) {
+                strongest = { error: jammer.getError(), power, bearingDeg };
             }
         }
-        return null;
-    }
-
-    // A jamming burst is itself an emission, and a loud one: any ship inside
-    // the cone hears it regardless of whose beam is where — hearing is
-    // one-way, and it does not depend on the energy contest (a jammer that
-    // cannot fool the radar is still being heard by it). The victim's RWR
-    // therefore marks the jammer as a strobe at its bearing, keyed by the
-    // jammer ship's own id — the same emitter its search contact would use,
-    // so the strobe replaces that symbol while the burst runs. Registered
-    // after illuminateRwr so a same-frame search contact does not overwrite it.
-    private registerJammingStrobes(
-        targets: Entity[],
-        ownerPos: { x: number; y: number },
-    ): void {
-        const now = this.scene.time.now;
-        for (const entity of targets) {
-            if (!this.hasRadar(entity)) continue;
-            if (!entity.radar.jammer.isActive()) continue;
-            if (!entity.radar.jammer.covers(entity.getPosition(), entity.getDirection(), ownerPos, this.range)) continue;
-
-            const bearingDeg = Phaser.Math.RadToDeg(
-                Math.atan2(entity.y - ownerPos.y, entity.x - ownerPos.x),
-            );
-            this.rwrReceiver.receive(String(entity.id), bearingDeg, false, now, true);
-        }
+        return strongest;
     }
 
     // What one ray of the beam lights up. Terrain is solid: nearer than
@@ -1650,7 +1661,7 @@ export class Radar {
         ownerPos: { x: number; y: number },
         targets: Entity[],
         terrain: Terrain[],
-        decoyCircles: Phaser.Geom.Circle[],
+        decoyCircles: ChaffCloud[],
         beamCentreDeg: number,
         beamWidthDeg: number,
         gasVolumes: GasVolume[],
@@ -1658,7 +1669,7 @@ export class Radar {
         terrain: { point: Phaser.Math.Vector2; normal: { x: number; y: number } } | null;
         // The cloud's echo, and the points where the ray enters and leaves it
         // — where the cloud deposits its clutter.
-        chaff: { hits: BeamHit[]; entry: Phaser.Math.Vector2; exit: Phaser.Math.Vector2 } | null;
+        chaff: (ChaffCrossing & { hits: BeamHit[] }) | null;
         ship: BeamHit | null;
     } {
         const shipHit = this.nearestHit(line, ownerPos, targets, beamCentreDeg, beamWidthDeg);
@@ -1687,19 +1698,17 @@ export class Radar {
         const chaff = chaffLit && cloud
             ? {
                 hits: this.chaffCells(cloud, ownerPos, stopPx, beamCentreDeg, beamWidthDeg, gas),
-                entry: cloud.entry,
-                exit: cloud.exit,
+                ...cloud,
             }
             : null;
 
         // A hull the ray reaches through the cloud pays for both crossings.
         const shipVisible = shipHit !== null && shipDistSq < terrainDistSq;
-        const throughChaff = chaffLit ? decoySettings.ONE_WAY_TRANSMISSION : 1;
         const ship: BeamHit | null = shipVisible && shipHit
             ? {
                 point: shipHit.point,
                 crossSection: shipHit.crossSection,
-                transmission: gas(shipHit.point) * throughChaff,
+                transmission: gas(shipHit.point) * chaffTransmission(ownerPos, shipHit.point, decoyCircles),
                 radialSpeed: radialSpeed(ownerPos, shipHit.point, shipHit.velocity),
             }
             : null;
@@ -1796,30 +1805,31 @@ export class Radar {
     // (signalPath.chaffCellCrossSection), weighted by the beam pattern at its
     // bearing like any other hit.
     private chaffCells(
-        cloud: { entry: Phaser.Math.Vector2; exit: Phaser.Math.Vector2 },
+        crossing: ChaffCrossing,
         ownerPos: { x: number; y: number },
         stopPx: number,
         beamCentreDeg: number,
         beamWidthDeg: number,
         gas: (point: { x: number; y: number }) => number,
     ): BeamHit[] {
-        const entryRange = Phaser.Math.Distance.BetweenPoints(ownerPos, cloud.entry);
+        const { entry, exit, cloud } = crossing;
+        const entryRange = Phaser.Math.Distance.BetweenPoints(ownerPos, entry);
         const chord = Math.max(0, Math.min(
-            Phaser.Math.Distance.BetweenPoints(cloud.entry, cloud.exit),
+            Phaser.Math.Distance.BetweenPoints(entry, exit),
             stopPx - entryRange,
         ));
         if (chord === 0) return [];
-        const dirX = (cloud.exit.x - cloud.entry.x) / (Phaser.Math.Distance.BetweenPoints(cloud.entry, cloud.exit) || 1);
-        const dirY = (cloud.exit.y - cloud.entry.y) / (Phaser.Math.Distance.BetweenPoints(cloud.entry, cloud.exit) || 1);
+        const dirX = (exit.x - entry.x) / (Phaser.Math.Distance.BetweenPoints(entry, exit) || 1);
+        const dirY = (exit.y - entry.y) / (Phaser.Math.Distance.BetweenPoints(entry, exit) || 1);
         const cells: BeamHit[] = [];
         for (let start = 0; start < chord; start += RADAR_PULSE_LENGTH_PX) {
             const depth = Math.min(RADAR_PULSE_LENGTH_PX, chord - start);
             const along = start + depth / 2;
-            const point = new Phaser.Math.Vector2(cloud.entry.x + dirX * along, cloud.entry.y + dirY * along);
+            const point = new Phaser.Math.Vector2(entry.x + dirX * along, entry.y + dirY * along);
             const bearingDeg = Phaser.Math.RadToDeg(Math.atan2(point.y - ownerPos.y, point.x - ownerPos.x));
             cells.push({
                 point,
-                crossSection: chaffCellCrossSection(Phaser.Math.Distance.BetweenPoints(ownerPos, point), depth)
+                crossSection: cloud.density * chaffCellCrossSection(Phaser.Math.Distance.BetweenPoints(ownerPos, point), depth)
                     * beamPattern(Math.abs(Phaser.Math.Angle.WrapDegrees(bearingDeg - beamCentreDeg)), beamWidthDeg),
                 transmission: gas(point),
                 radialSpeed: 0,
@@ -1832,11 +1842,11 @@ export class Radar {
     // through it, not just at its rim: logged at the entry, the middle and the
     // exit, so the cells it fills are the cells the clutter filter switches
     // into.
-    private logChaffClutter(chaff: { entry: Phaser.Math.Vector2; exit: Phaser.Math.Vector2 }): void {
+    private logChaffClutter(chaff: ChaffCrossing): void {
         const now = this.scene.time.now;
         const middle = { x: (chaff.entry.x + chaff.exit.x) / 2, y: (chaff.entry.y + chaff.exit.y) / 2 };
         for (const point of [chaff.entry, middle, chaff.exit]) {
-            this.cfarDetector.addClutter(point, CLUTTER_CHAFF_DENSITY, now);
+            this.cfarDetector.addChaff(point, chaff.cloud);
         }
         // One sighting per cloud: a chord within a cloud's width of a known one
         // is the same cloud, or one laid into it.
@@ -1858,8 +1868,8 @@ export class Radar {
     private nearestChaffCrossing(
         line: Phaser.Geom.Line,
         ownerPos: { x: number; y: number },
-        decoyCircles: Phaser.Geom.Circle[],
-    ): { entry: Phaser.Math.Vector2; exit: Phaser.Math.Vector2 } | null {
+        decoyCircles: ChaffCloud[],
+    ): ChaffCrossing | null {
         let nearest: ReturnType<Radar['nearestChaffCrossing']> = null;
         let nearestDistSq = Infinity;
 
@@ -1882,7 +1892,7 @@ export class Radar {
             const dSq = Phaser.Math.Distance.Squared(ownerPos.x, ownerPos.y, entry.x, entry.y);
             if (dSq >= nearestDistSq) continue;
             nearestDistSq = dSq;
-            nearest = { entry, exit };
+            nearest = { entry, exit, cloud: circle };
         }
 
         return nearest;

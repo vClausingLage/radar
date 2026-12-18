@@ -5,6 +5,7 @@ import { world } from '../settings';
 // hauler passes between the player and the hostile flight and sits in the
 // player's track gate on the way.
 const MULE_LANE_Y = 1250;
+const FORMATION_OFFSET = 700;
 const MULE_SPEED = 0.06;
 
 // Free-play theatre 5 - ESCORT. The player leads a two-ship element: a friendly
@@ -26,7 +27,7 @@ export default class Escort extends Game {
 
     // Well south of the hostile flight, nose north, with the lane between.
     protected playerStart(): { x: number; y: number; direction: number } {
-        return { x: world.WIDTH / 2, y: world.HEIGHT - world.BORDER_MARGIN, direction: 270 };
+        return { x: world.WIDTH / 2, y: MULE_LANE_Y + FORMATION_OFFSET, direction: 270 };
     }
 
     protected buildScenario(): void {
@@ -40,7 +41,7 @@ export default class Escort extends Game {
 
         const flight = this.add.flight({
             x: world.WIDTH / 2,
-            y: world.BORDER_MARGIN,
+            y: MULE_LANE_Y - FORMATION_OFFSET,
             direction: 90,
             speed: .1,
             ...this.escalate(),
@@ -50,7 +51,8 @@ export default class Escort extends Game {
         // The Mule: a hauler, friendly, flying its lane west to east. It never
         // attacks, and nothing on the radar picture says whose it is.
         this.targets.push(this.add.target({
-            x: world.BORDER_MARGIN,
+            // Cross the centreline at 61–78 s, before a straight-in merge at 117 s.
+            x: world.WIDTH / 2 - this.layout.between(220, 280),
             y: MULE_LANE_Y,
             direction: 0,
             speed: MULE_SPEED,

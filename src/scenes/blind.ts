@@ -13,12 +13,12 @@ export default class Blind extends Game {
 
     protected buildScenario(): void {
         this.targets.push(
-            this.add.target({ x: 900, y: 700, direction: 90, speed: .1, type: 'cruiser', ...this.escalate('grinder') }),
-            this.add.target({ x: 1900, y: 1000, direction: 135, speed: .1, type: 'cruiser', archetype: 'hunter' }),
+            this.add.target({ x: 1090, y: 1100, direction: 68, speed: .1, type: 'cruiser', ...this.escalate('grinder') }),
+            this.add.target({ x: 1890, y: 1420, direction: 107, speed: .1, type: 'cruiser', archetype: 'hunter' }),
             // An armed hauler, its flank to the player: the biggest echo in the
             // theatre and so the first on the scope, long before the ships that
             // matter. It is slow and turns like a freighter, and it shoots.
-            this.add.target({ x: 1400, y: 1500, direction: 0, speed: .06, type: 'cruiser', hull: 'cargo', archetype: 'grinder' }),
+            this.add.target({ x: 1480, y: 1730, direction: 0, speed: .06, type: 'cruiser', hull: 'cargo', archetype: 'grinder' }),
         );
     }
 

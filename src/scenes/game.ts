@@ -1,3 +1,4 @@
+import { skirmishRocks, skirmishStarts } from './layout';
 import Phaser from "phaser";
 import { ScenarioKey } from "./startMenu";
 import { createPlayerShipFactory } from "../entities/shipFactory";
@@ -10,10 +11,12 @@ import { WorldSize } from "../types";
 import { profiler } from "../performance/profiler";
 import { GasCloud } from "../entities/gasCloud";
 import { Starfield } from "../entities/starfield";
+import { CHAFF_DEPLOYED, Decoy, type ChaffCloud } from "../entities/decoy";
 import { PlayerShip, Target } from "../entities/ship";
 import { archetypeForRoll, playerShipSettings, rubberBandSettings, VISIBILITY_FADE_BAND_PX, VISIBILITY_RANGE_PX, world } from "../settings";
 import { createMissileFactory, MISSILE_SPAWNED_EVENT } from "../entities/missileFactory";
-import type { Missile } from "../entities/missiles";
+import { MissileGuidance } from "../radar/systems/modules/missileGuidance";
+import { createMissileFrames, type Missile } from "../entities/missiles";
 import { CollisionRegistrar } from "../physics/collisionRegistrar";
 import { PhysicsRenderer } from "../physics/renderer/physicsRenderer";
 import { AudioPlayer } from "../audio/audioPlayer";
@@ -100,6 +103,8 @@ export default class Game extends Phaser.Scene
   // Matter physics uses collision categories instead of groups
   protected physicsRenderer!: PhysicsRenderer;
   private collisionRegistrar?: CollisionRegistrar;
+  protected layoutSeed = 0;
+  protected layout!: Phaser.Math.RandomDataGenerator;
   protected scenario: ScenarioKey = 'skirmish';
   // How hard the opposition's pilots are. Public: the ship factory reads it.
   difficulty: Difficulty = 'regular';
@@ -117,6 +122,8 @@ export default class Game extends Phaser.Scene
   // Every missile in flight, whoever fired it: seen by eye like a ship, so it
   // fades with distance too. Its explosion is a separate sprite and does not —
   // a detonation is bright enough to be seen from anywhere on the map.
+  private readonly autonomousGuidance = new MissileGuidance();
+  private readonly chaff = new Set<Decoy>();
   private missiles = new Set<Missile>();
   // Time owed to the simulation, and the fixed ticks this frame runs (see
   // SIM_STEP_MS). A subclass that steps a radar of its own steps it that many
@@ -148,8 +155,12 @@ export default class Game extends Phaser.Scene
     super(key);
   }
 
-  init(data: { scenario?: ScenarioKey; difficulty?: Difficulty })
+  init(data: { scenario?: ScenarioKey; difficulty?: Difficulty; layoutSeed?: number })
   {
+    // Rematches reuse the opening geometry. Returning to the menu rolls
+    // another layout without consuming the simulation's seeded dice.
+    this.layoutSeed = data?.layoutSeed ?? crypto.getRandomValues(new Uint32Array(1))[0];
+    this.layout = new Phaser.Math.RandomDataGenerator([String(this.layoutSeed)]);
     this.scenario = data?.scenario ?? 'skirmish';
     // A restart arrives with no data: keep what this instance was last given
     // (Phaser reuses it) rather than falling back to 'regular' mid-session.
@@ -161,7 +172,7 @@ export default class Game extends Phaser.Scene
     this.load.image('universe', 'universe.png');
     this.load.image('ship', 'ship.png');
     this.load.image('rwr', 'rwr_screen.png');
-    this.load.image('missile', 'missile.png');
+    this.load.image('missileSource', 'missile.png');
     this.load.image('asteroid', 'asteroid.png');
     this.load.image('flares', 'flares.png');
     this.load.image('chaff', 'chaff.png');
@@ -224,6 +235,7 @@ export default class Game extends Phaser.Scene
 
   create()
   {
+    createMissileFrames(this.textures);
     // Phaser reuses the scene instance across stop/start, so these still hold
     // whatever the last run put in them. The game objects themselves went with
     // the old display list, but the lists did not: a stale gas cloud has no
@@ -235,6 +247,12 @@ export default class Game extends Phaser.Scene
     this.extraFadeAssets = [];
     this.groupedFadeAssets = new Set();
     this.missiles = new Set();
+    const registerChaff = (cloud: Decoy) => this.chaff.add(cloud);
+    this.events.on(CHAFF_DEPLOYED, registerChaff);
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      this.events.off(CHAFF_DEPLOYED, registerChaff);
+      this.chaff.clear();
+    });
     this.simClockMs = 0;
     this.simTicks = 0;
     // The scene's event bus outlives a restart, so the listener comes off at
@@ -297,13 +315,13 @@ export default class Game extends Phaser.Scene
     this.player.radar.eventEmitter.on('missile-fired', (weaponType) => {
       this.missileCallout?.announceFired(weaponType as string);
     });
-    // What became of a round: it burned out short of anything, or the lock
+    // What became of a round: it expired short of anything, or the lock
     // that fed a semi-active round broke and left it flying blind. Both are
     // news to the shooter only, so only the player's radar is listened to.
     const emitter = this.player.radar.eventEmitter;
-    const onLost = (weaponType: unknown) => {
-      this.missileCallout?.announceLost();
-      this.showMissileNotice(`${weaponType} LOST - BURNOUT`);
+    const onLost = (weaponType: unknown, reason: unknown) => {
+      if (reason === 'energy') this.missileCallout?.announceLost();
+      this.showMissileNotice(`${weaponType} LOST - ${reason === 'energy' ? 'LOW ENERGY' : 'FLIGHT LIMIT'}`);
     };
     const onBallistic = (weaponType: unknown) => {
       this.missileCallout?.announceBallistic();
@@ -378,7 +396,7 @@ export default class Game extends Phaser.Scene
   // Same scenario, same difficulty, fresh world. A restart carries no data
   // unless it is handed some.
   private rematch(): void {
-    this.scene.restart({ scenario: this.scenario, difficulty: this.difficulty });
+    this.scene.restart({ scenario: this.scenario, difficulty: this.difficulty, layoutSeed: this.layoutSeed });
   }
 
   // Whether this scene is a real sortie - one whose result is remembered and
@@ -509,7 +527,7 @@ export default class Game extends Phaser.Scene
     const messages: Record<ScenarioKey, string> = {
       duel: 'There is a target drone in front of you. It cannot move and does not defend itself - its radar only searches. Use it to practise tracking, locking and the VIM-177.',
       occluded: 'There is a stationary drone behind the asteroid, out of your missiles\' reach from here. Close in, then use your VIM-220 with waypoints to go round the rock. It does not defend itself - its radar only searches.',
-      skirmish: 'Free scenario.',
+      skirmish: `SKIRMISH — FIELD ${this.layoutSeed}. Eight drifting rocks. The lane straight ahead starts clear. Slow cover to starboard.`,
     };
     return messages[this.scenario];
   }
@@ -655,60 +673,19 @@ export default class Game extends Phaser.Scene
 
   // Scenario 3 — the original mixed scene: several ships and scattered asteroids.
   private buildSkirmish(): void {
-    const target1 = this.add.target({
-      x: 1200,
-      y: 700,
-      direction: 180,
-      speed: .1,
-      type: 'cargo',
-    });
-    const target2 = this.add.target({
-      x: 2000,
-      y: 1200,
-      direction: 180,
-      speed: .1,
-      type: 'cruiser',
-      ...this.escalate(),
-    });
-    const target3 = this.add.target({
-      x: 800,
-      y: 2100,
-      direction: 90,
-      speed: .1,
-      type: 'cruiser',
-      archetype: archetypeForRoll(this.difficulty, Math.random()),
-    });
-    const target4 = this.add.target({
-      x: 2300,
-      y: 2300,
-      direction: 270,
-      speed: .1,
-      type: 'cargo',
-    });
-    this.targets.push(target1, target2, target3, target4);
+    const starts = skirmishStarts(this.difficulty);
+    this.targets.push(
+      this.add.target({ ...starts.freighter, direction: 180, speed: .1, type: 'cargo' }),
+      this.add.target({ ...starts.lead, direction: 98, speed: .1, type: 'cruiser', ...this.escalate() }),
+      this.add.target({
+        ...starts.flank, direction: 60, speed: .1, type: 'cruiser',
+        archetype: archetypeForRoll(this.difficulty, Math.random()),
+      }),
+      this.add.target({ ...starts.crossing, direction: 270, speed: .1, type: 'cargo' }),
+    );
 
-    // ASTEROIDS — scattered randomly, clear of the player's start position.
-    const playerStart = playerShipSettings.START_POSITION;
-    const ASTEROID_COUNT = 8;
-    const SPAWN_MARGIN = 150;
-    const CLEAR_RADIUS = 400;
-    for (let i = 0; i < ASTEROID_COUNT; i++) {
-      let x: number;
-      let y: number;
-      do {
-        x = Phaser.Math.Between(SPAWN_MARGIN, this.world.width - SPAWN_MARGIN);
-        y = Phaser.Math.Between(SPAWN_MARGIN, this.world.height - SPAWN_MARGIN);
-      } while (Phaser.Math.Distance.Between(x, y, playerStart.x, playerStart.y) < CLEAR_RADIUS);
-
-      this.registerTerrain(this.add.asteroid({
-        position: { x, y },
-        direction: Phaser.Math.Between(0, 359),
-        // A drifting rock, not a missile: per frame, 0.02-0.12 is 1-7 px/s,
-        // about the ship's own pace. At 0.2-1.2 (12-70 px/s, up to twelve
-        // times the ship) a rock could not be seen coming and ended most runs
-        // by ramming whoever happened to be in the way, the AI ships first.
-        speed: Phaser.Math.FloatBetween(0.02, 0.12),
-      }));
+    for (const rock of skirmishRocks(this.layout, this.world, playerShipSettings.START_POSITION, this.targets)) {
+      this.registerTerrain(this.add.asteroid(rock));
     }
   }
 
@@ -748,12 +725,16 @@ export default class Game extends Phaser.Scene
     const playerSpeed = player.getCurrentSpeed?.() ?? playerShipSettings.SPEED;
     player.controller?.update(playerSpeed);
 
-    // Chaff clouds from every ship (pruned/faded here); their circles block any
-    // radar beam or missile seeker passing through — so AI chaff defeats the
-    // player's radar just as the player's defeats the AI.
-    const decoyCircles = [player, ...this.targets]
-      .flatMap(ship => ship.getActiveDecoys())
-      .map(d => d.getCircle());
+    const decoyCircles: ChaffCloud[] = [];
+    for (const decoy of this.chaff) {
+      if (decoy.isExpired(this.time.now)) {
+        this.chaff.delete(decoy);
+        decoy.destroy();
+      } else {
+        decoy.update(this.time.now);
+        decoyCircles.push(decoy.getCircle());
+      }
+    }
 
     // Gas clouds: spread a little further, churn their puffs, and hand the
     // radar the capsule each one currently occupies. Every radar in the world
@@ -770,6 +751,19 @@ export default class Game extends Phaser.Scene
     for (let tick = 0; tick < this.simTicks; tick++) {
       // A hull lost in an earlier tick of this frame takes no further part.
       const allShips = [player, ...this.targets].filter(ship => ship.active && ship.body);
+      // Live shooters step their own rounds. Take over only rounds whose
+      // launcher is gone, with no illumination, track updates or uplink.
+      const detached: Missile[] = [];
+      for (const missile of this.missiles) {
+        if (!missile.owner?.active || !missile.owner.body) detached.push(missile);
+      }
+      if (detached.length) {
+        this.autonomousGuidance.update(detached, this.simStepMs, {
+          sttTrack: null, tracks: [], remoteTracks: [], datalink: null,
+          targets: allShips, irSources: allShips, decoyCircles, gasVolumes,
+          terrain: this.terrain, now: this.time.now,
+        });
+      }
       allShips.forEach(ship => {
         ship.radar.setIffAvailable(iffOn);
         ship.radar.update(this.simStepMs, ship.getDirection(), allShips, this.graphics!, decoyCircles, this.terrain, gasVolumes);
